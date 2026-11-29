@@ -12,28 +12,33 @@ submarine plugs into the API and for the build files; none of its tactics code i
 
 ## Results
 
-Head-to-head against the four built-in submarines, league rules (alternating spawns, CPU
-guardrails, two-hour limit). Lab runs of 96 matches per opponent on a map set the tuning never
-saw (`--seed 20261127`), plus the official `mvn -Pmatch33` profile:
+Head-to-head against the four built-in submarines of SeaRobots 0.1.4, league rules (alternating
+spawns, CPU guardrails, two-hour limit). Lab runs of 96 matches per opponent on a map set the
+tuning never saw (`--seed 20261127`), plus the official `mvn -Pmatch33` profile:
 
 | Opponent | Lab, 96 matches (W–L–D) | `-Pmatch33 -Dseed=202612` (W–L–D) |
 |---|---|---|
 | Default | 94–0–2  | not run |
-| Codex   | 93–1–2  | 33–0–0 |
-| Claude  | 88–1–7  | 31–0–2 |
-| Gemini  | 67–17–11 (one match dropped, see below) | 24–6–3 |
+| Codex   | 93–1–2 (one draw is a forfeit, see below) | 32–0–1 |
+| Claude  | 86–2–8  | 32–0–1 |
+| Gemini  | 70–20–6 | 23–6–4 |
 
-Across the map sets used during development the Gemini result ranged from about 66 % to 78 % wins,
-so read that row as "roughly seventy percent".
+The tactics were tuned on SeaRobots 0.1.3, where the same series gave much the same numbers
+(Gemini 67–17–11 in the lab). Across the map sets used during development the Gemini result ranged
+from about 66 % to 78 % wins, so read that row as "roughly seventy percent".
 
-Gemini is by far the strongest built-in (in 24 lab matches each it beat Claude 22–0 with two draws
-and Codex 23–1) and is the one opponent that still wins a meaningful share. Controller CPU use is around 0.5–2 s
+Gemini is by far the strongest built-in (in 24 lab matches each it beat Claude 24–0 and Codex 23–0
+with one draw) and is the one opponent that still wins a meaningful share. Controller CPU use is around 0.5–2 s
 per match, peaking under 4 s against the league cap of 30 s.
 
-One caveat about measuring: the engine's hull-on-seabed contact solver occasionally slows to a
-crawl when a submarine runs itself onto a beach (the Default submarine does this now and then).
-The lab gives up on such a match after 100 s of wall time and reports it as dropped;
-`mvn -Pmatch33` has no such guard and can sit on one match for a long time.
+The forfeit: in one lab match against Codex the boat, having already sunk its opponent, was boxed
+in between an island and the edge of the battle area with torpedoes still running, and left the
+area. It is the boat's only forfeit in these 483 matches.
+
+One caveat about measuring: the lab gives up on a match after 100 s of wall time and reports it as
+dropped (on a busy machine that guard cuts long matches short, so run series on a quiet one). On
+0.1.3 the engine's hull-on-seabed contact solver occasionally slowed to a crawl when a submarine
+ran itself onto a beach, and one Gemini match was dropped for it; on 0.1.4 no match was dropped.
 
 ## How it fights
 
