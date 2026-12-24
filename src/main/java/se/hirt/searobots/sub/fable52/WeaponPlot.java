@@ -77,7 +77,7 @@ final class WeaponPlot {
 
 	/** Feeds one torpedo echo from the current ping. */
 	void observe(long tick, double selfX, double selfY, double x, double y, double z, double enemyX, double enemyY,
-			boolean enemyKnown) {
+			boolean enemyKnown, int ownUnplotted) {
 		Weapon best = null;
 		double bestD = Double.MAX_VALUE;
 		for (Weapon w : weapons) {
@@ -138,7 +138,8 @@ final class WeaponPlot {
 		if (slot.own) {
 			pendingOwn--;
 			slot.launchTick = ownLaunchTick;
-		} else if (enemyKnown && Math.hypot(x - enemyX, y - enemyY) < 420) {
+		} else if (enemyKnown && ownUnplotted <= 0 && Math.hypot(x - enemyX, y - enemyY) < 420) {
+			// Beside the enemy and none of ours unaccounted for: it has just left his tubes.
 			slot.hostile = true;
 		}
 	}
@@ -150,7 +151,8 @@ final class WeaponPlot {
 				continue;
 			}
 			double unseen = (tick - w.tick) * 0.02;
-			if ((w.misses >= 4 && unseen > 20) || unseen > 60 || w.fuelLeft(tick) < -12) {
+			if ((w.misses >= 4 && unseen > 20) || unseen > 60 || (!w.own && w.fuelLeft(tick) < -12)
+					|| (tick - w.launchTick) * 0.02 > 1600) {
 				w.live = false;
 			}
 		}
@@ -159,16 +161,43 @@ final class WeaponPlot {
 		}
 	}
 
-	/** True if the weapon is coming our way and has the legs to arrive. */
-	boolean isThreat(Weapon w, long tick, double selfX, double selfY) {
+	/** Number of live tracks known to be our own weapons. */
+	int ownPlotted() {
+		int count = 0;
+		for (Weapon w : weapons) {
+			if (w.live && w.own) {
+				count++;
+			}
+		}
+		return count;
+	}
+
+	/**
+	 * True if the weapon is coming our way and has the legs to arrive. A weapon of unknown origin
+	 * that is running at the enemy rather than away from him is one of ours that was lost from
+	 * the plot for a while.
+	 */
+	boolean isThreat(Weapon w, long tick, double selfX, double selfY, double enemyX, double enemyY,
+			boolean enemyKnown) {
 		if (!w.live) {
 			return false;
 		}
-		double fuel = w.fuelLeft(tick);
+		double fuel = w.own ? Math.max(w.fuelLeft(tick), 60) : w.fuelLeft(tick);
 		if (fuel <= -3) {
 			return false;
 		}
 		double range = Math.hypot(w.px(tick) - selfX, w.py(tick) - selfY);
+		if (!w.own && !w.hostile && enemyKnown && w.sightings >= 2) {
+			double wx = w.px(tick), wy = w.py(tick);
+			double toEnemy = Math.hypot(enemyX - wx, enemyY - wy);
+			double v = Math.hypot(w.vx, w.vy);
+			if (v > 5 && toEnemy < range && toEnemy > 1) {
+				double cos = (w.vx * (enemyX - wx) + w.vy * (enemyY - wy)) / (v * toEnemy);
+				if (cos > 0.8) {
+					return false;
+				}
+			}
+		}
 		boolean coming;
 		if (Double.isNaN(w.closing)) {
 			coming = w.hostile; // just launched at us; assume the worst until the next ping

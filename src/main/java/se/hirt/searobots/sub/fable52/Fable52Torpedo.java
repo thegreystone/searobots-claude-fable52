@@ -1,5 +1,6 @@
 package se.hirt.searobots.sub.fable52;
 
+import se.hirt.searobots.api.BattleArea;
 import se.hirt.searobots.api.SonarContact;
 import se.hirt.searobots.api.TerrainMap;
 import se.hirt.searobots.api.TorpedoController;
@@ -36,6 +37,7 @@ public class Fable52Torpedo implements TorpedoController {
 	private static final double SUB_TOP_SPEED = 15.5;
 
 	private TerrainMap terrain;
+	private BattleArea area;
 	private long launchTick = -1;
 	private long missionTick;
 	private double launchHeading;
@@ -51,6 +53,12 @@ public class Fable52Torpedo implements TorpedoController {
 	private final double[] hx = new double[HISTORY];
 	private final double[] hy = new double[HISTORY];
 	private final long[] ht = new long[HISTORY];
+	private final double[] hr = new double[HISTORY];
+	private final double[] hz = new double[HISTORY];
+	/** Rate at which the target changes depth (m/s, positive up). */
+	private double tvz;
+	/** Last heading the target was seen to make way on (NaN: never seen moving). */
+	private double hullHeading = Double.NaN;
 	private int hCount, hHead;
 	/** How well the briefed position can be trusted before the first own fix (metres). */
 	private double briefingError = 250.0;
@@ -61,10 +69,30 @@ public class Fable52Torpedo implements TorpedoController {
 	private long ownerFixTick = -1;
 
 	private boolean clear;
+	/** No echo of the target for so long that the track is only a place to start looking. */
+	private boolean lost;
+	private static final double COAST_SECONDS = 25.0;
+	private long avoidTick = -1000;
+	private double avoidOffset;
+
+	// Energy management: the motor burns fuel by the second whenever it is on, at any power, and
+	// not at all when it is off. A weapon that sprints only when the sprint will get there, and
+	// otherwise pulses and glides, stays dangerous for twice as long.
+	private final Engagement sim = new Engagement();
+	private boolean sprint = true;
+	private boolean burning = true;
+	private long energyTick = -1000;
+	private double targetHp = 1.0;
+	/** 0: sprint only when it catches a runner; 1: always sprint; 2: sprint also at a target that is not running. */
+	private int doctrine;
+	private double sprintSlack = 300.0;
+	private static final int REATTACK = 1;
+	private static final boolean COMMAND_DET = true;
 
 	@Override
 	public void onLaunch(TorpedoLaunchContext context) {
 		terrain = context.terrain();
+		area = context.config() != null ? context.config().battleArea() : null;
 		Vec3 p = context.launchPosition();
 		launchHeading = context.launchHeading();
 		ox = p.x();
@@ -94,6 +122,10 @@ public class Fable52Torpedo implements TorpedoController {
 					fuse = Double.parseDouble(f[11]);
 					briefingError = Double.parseDouble(f[12]);
 				}
+				if (f.length >= 15) {
+					targetHp = Geo.clamp(Double.parseDouble(f[13]), 0.05, 1.0);
+					doctrine = (int) Double.parseDouble(f[14]);
+				}
 			}
 		} catch (NumberFormatException e) {
 			haveTarget = false;
@@ -118,7 +150,6 @@ public class Fable52Torpedo implements TorpedoController {
 		double speed = Math.max(in.speed(), 1.0);
 		double dt = in.deltaTimeSeconds();
 		double sinceLaunch = (tick - launchTick) * dt;
-		out.setThrottle(1.0);
 
 		// ── Sense ──
 		if (in.activeSonarCooldownTicks() == 0 && tick - launchTick > 25) {
@@ -133,30 +164,79 @@ public class Fable52Torpedo implements TorpedoController {
 		double ownerRange = Math.hypot(opx - pos.x(), opy - pos.y());
 
 		if (!haveTarget) {
+			out.setThrottle(1.0);
 			out.setRudder(0);
 			out.setSternPlanes(0);
 			return;
 		}
 
 		// ── Where will the target be when we get there? ──
-		double age = (tick - targetTick) * dt;
+		// A track that has had no echo for a while is not carried on: the target may have done
+		// anything since, and a weapon that follows a stale line ends up sprinting at empty water.
+		double sinceFix = (tick - (lastFixTick < 0 ? missionTick : lastFixTick)) * dt;
+		lost = sinceFix > (lastFixTick < 0 ? 60.0 : 30.0);
+		double age = Math.min((tick - targetTick) * dt, COAST_SECONDS);
 		double px = tx + tvx * age, py = ty + tvy * age;
 		double rx = px - pos.x(), ry = py - pos.y();
 		double range = Math.hypot(rx, ry);
-		double tGo = interceptTime(rx, ry, tvx, tvy, Math.max(speed, 18.0));
-		double ax = px + tvx * tGo, ay = py + tvy * tGo;
-		double aimZ = tz;
+		double lead = lost ? 0 : 1;
+		double tGo = interceptTime(rx, ry, tvx * lead, tvy * lead, Math.max(speed, sprint ? 18.0 : 9.0));
+		double ax = px + tvx * lead * tGo, ay = py + tvy * lead * tGo;
+		// Depth is tracked like position: a boat that dives away is led, not followed.
+		double pz = tz + tvz * Math.min(age, 5.0);
+		double aimZ = pz + tvz * lead * Math.min(tGo, 20.0);
+		if (area != null) {
+			// The target cannot leave the battle area, and neither may the weapon.
+			for (int i = 0; i < 6 && area.distanceToBoundary(ax, ay) < 150; i++) {
+				ax = px + (ax - px) * 0.7;
+				ay = py + (ay - py) * 0.7;
+			}
+			for (int i = 0; i < 8 && area.distanceToBoundary(ax, ay) < 150; i++) {
+				ax *= 0.96;
+				ay *= 0.96;
+			}
+		}
 
 		// A spent weapon that cannot coast onto the target is only a hazard: get rid of it.
 		if (in.fuelRemaining() <= 0 && speed < 14.0 && range > 120 && ownerRange > 90) {
 			out.detonate();
 			return;
 		}
+		if (COMMAND_DET && clear && !lost && fixes >= 3 && range < 160 && ownerRange > 200 && commandDetonate(in, pos, pose.heading(),
+				pose.pitch(), speed, px, py, pz)) {
+			out.detonate();
+			return;
+		}
+		out.setThrottle(throttle(in, tick, pos, pose.heading(), speed, px, py, range, sinceLaunch, ownerRange));
 
 		double wantHeading = Geo.bearing(pos.x(), pos.y(), ax, ay);
 
+		if (lost && range < 350) {
+			// Nothing where the track ended: circle there and keep pinging.
+			wantHeading = Geo.norm(pose.heading() + 0.6);
+		}
+		// Land cannot be swum over: go round it.
+		if (tick - avoidTick >= 10) {
+			avoidTick = tick;
+			avoidOffset = landFreeOffset(pos, wantHeading, px, py);
+		}
+		wantHeading = Geo.norm(wantHeading + avoidOffset);
+
+		if (area != null && area.distanceToBoundary(pos.x(), pos.y()) < 260) {
+			// Too close to the edge: come back in whatever the target does.
+			double gx = area.distanceToBoundary(pos.x() + 10, pos.y()) - area.distanceToBoundary(pos.x() - 10, pos.y());
+			double gy = area.distanceToBoundary(pos.x(), pos.y() + 10) - area.distanceToBoundary(pos.x(), pos.y() - 10);
+			if (Math.hypot(gx, gy) > 1e-6) {
+				double inward = Math.atan2(gx, gy);
+				double off = Geo.wrap(wantHeading - inward);
+				if (Math.abs(off) > Math.toRadians(70)) {
+					wantHeading = Geo.norm(inward + Math.signum(off) * Math.toRadians(70));
+				}
+			}
+		}
+
 		// ── Keep clear of the launcher: its hull sets off the fuse just as well ──
-		double safe = fuse + 55.0;
+		double safe = fuse + (sprint ? 55.0 : 200.0);
 		if (!clear) {
 			// Run straight out of the tube until there is room to turn.
 			if (ownerRange > safe + 40 || sinceLaunch > 25) {
@@ -182,9 +262,9 @@ public class Fable52Torpedo implements TorpedoController {
 			floorAhead = Math.max(floorAhead, terrain.elevationAt(pos.x() + sinH * d, pos.y() + cosH * d));
 		}
 		double wantZ = aimZ;
-		if (range > 700) {
-			// Run in shallow and come down onto the target late: sound carries over the ridges up
-			// there, and there is less sea floor to hit.
+		if (range > 600 + 6.0 * Math.max(0, -38 - aimZ)) {
+			// Run in shallow: sound carries over the ridges up there, and there is less sea floor
+			// to hit. Come down in good time, though, on a slope the weapon can fly out of.
 			wantZ = Math.max(aimZ, -38);
 		}
 		double minZ = floorAhead + (range < 150 ? 4 : 14);
@@ -216,8 +296,175 @@ public class Fable52Torpedo implements TorpedoController {
 		out.setSternPlanes(finFor(Geo.clamp(qCmd / kPitch, -CL_PEAK, CL_PEAK)));
 
 		out.publishTarget(ax, ay, aimZ);
-		out.publishDiagnostics(px, py, tz, Geo.norm(Math.atan2(tvx, tvy)), Math.hypot(tvx, tvy), ax, ay, aimZ,
-				!clear ? "RUNOUT" : (fixes == 0 ? "BLIND" : (range < 400 ? "TERMINAL" : "HOMING")));
+		out.publishDiagnostics(px, py, pz, Double.isNaN(hullHeading) ? 0 : Geo.norm(hullHeading), Math.hypot(tvx, tvy), ax, ay, aimZ,
+				!clear ? "RUNOUT" : (lost ? "LOST" : (fixes == 0 ? "BLIND" : (range < 400 ? "TERMINAL" : (sprint ? "HOMING" : "ECON")))));
+	}
+
+	/**
+	 * Motor on or off. The motor burns fuel by the second whenever it is on, and none when it is
+	 * off, so the fuel is spent where it decides something: on a sprint that ends in a hit even if
+	 * the target turns away and runs flat out. Until the target is that close the weapon creeps
+	 * toward it, pulsing and gliding on a sixth of the fuel, and stays dangerous for many minutes:
+	 * the target cannot come near it, cannot stop, and cannot be cornered.
+	 */
+	private double throttle(TorpedoInput in, long tick, Vec3 pos, double heading, double speed, double px, double py,
+			double range, double sinceLaunch, double ownerRange) {
+		double fuel = in.fuelRemaining();
+		if (sinceLaunch < 30.0 || ownerRange < 800 || fuel <= 0) {
+			sprint = true;
+			return 1.0;
+		}
+		if (lost) {
+			// Nothing to sprint at: look for the target on as little fuel as possible.
+			sprint = false;
+			if (speed < 6.5) {
+				burning = true;
+			} else if (speed > 10.0) {
+				burning = false;
+			}
+			return burning ? 1.0 : 0.0;
+		}
+		if (doctrine == 1 || range < 700) {
+			sprint = true;
+			return 1.0;
+		}
+		double tSpeed = Math.hypot(tvx, tvy);
+		double los = Math.atan2(px - pos.x(), py - pos.y());
+		// Rate at which the target opens the range by its own motion.
+		double away = tvx * Math.sin(los) + tvy * Math.cos(los);
+		if (tick - energyTick >= 25) {
+			energyTick = tick;
+			double th = tSpeed > 1.0 ? Math.atan2(tvx, tvy) : los;
+			boolean kill = sim.run(pos.x(), pos.y(), heading, speed, px, py, th, tSpeed, 0, targetHp, true, 0.0,
+					fuel - 6.0);
+			double slack = sim.closest;
+			// A target that is not running is closed fastest and cheapest now: every second of
+			// sprint buys more range than it ever will again, and a quick hit is one he cannot answer.
+			boolean meeting = sim.run(pos.x(), pos.y(), heading, speed, px, py, th, tSpeed, 0, targetHp, false, 0.0,
+					fuel - 10.0);
+			if (kill || slack < sprintSlack || (doctrine == 2 && meeting && away < 3.0)) {
+				sprint = true;
+			} else if (sprint && slack > 1.5 * sprintSlack + 100 && (doctrine != 2 || away > 6.0 || !meeting)) {
+				sprint = false;
+			}
+			if (!sprint && fuel < 50 && meeting) {
+				sprint = true; // nearly dry: take the shot that a target holding its course would not survive
+			}
+		}
+		if (sprint) {
+			burning = true;
+			return 1.0;
+		}
+		// Running after a target that is opening the range at full speed gains nothing; follow it
+		// cheaply instead. One that is not running is approached at a brisker cruise.
+		double lo = away > 5.0 ? 6.5 : 10.0;
+		double hi = away > 5.0 ? 10.0 : 15.0;
+		if (speed < lo) {
+			burning = true;
+		} else if (speed > hi) {
+			burning = false;
+		}
+		return burning ? 1.0 : 0.0;
+	}
+
+	// Submarine hull as the fuse sees it: an ellipsoid, semi-axes in metres.
+	private static final double HULL_A = 38.0, HULL_B = 5.5, HULL_C = 4.5;
+	private static final double BOW = 2.5;
+
+	/**
+	 * The proximity fuse is set as tight as it goes, so that a weapon that runs true goes off
+	 * against the hull. One that is going to pass alongside instead must not sail on: it goes off
+	 * by command at the moment the hull is as close as it is going to get.
+	 */
+	private boolean commandDetonate(TorpedoInput in, Vec3 pos, double heading, double pitch, double speed, double px,
+			double py, double pz) {
+		double cp = Math.cos(pitch), sp = Math.sin(pitch);
+		double dx = Math.sin(heading) * cp, dy = Math.cos(heading) * cp;
+		double bx = pos.x() + dx * BOW, by = pos.y() + dy * BOW, bz = pos.z() + sp * BOW;
+		double d0 = hullDistance(bx - px, by - py, bz - pz);
+		// The same a tenth of a second on, both hulls carried forward: closing or opening?
+		double h = 0.1;
+		double d1 = hullDistance(bx + dx * speed * h - (px + tvx * h), by + dy * speed * h - (py + tvy * h),
+				bz + sp * speed * h - (pz + tvz * h));
+		if (d0 >= 46) {
+			return false;
+		}
+		// Close enough already to finish a target this weak: do not wait for better.
+		double sure = 1200.0 * Geo.sq(1.0 - Math.min(50.0, d0 + 5.0) / 50.0);
+		if (sure >= targetHp * 1000.0 + 40.0 && targetHp < 0.65) {
+			return true;
+		}
+		if (d1 <= d0) {
+			return false;
+		}
+		// Opening. With fuel to come round for another pass only a close one is worth the weapon;
+		// without it, whatever harm can still be done is done now.
+		double tSpeed = Math.min(Math.hypot(tvx, tvy), 15.5);
+		double again = 35.0 + (tSpeed * 25.0 + 150.0) / (22.0 - tSpeed);
+		double limit = REATTACK == 0 || in.fuelRemaining() < (REATTACK == 1 ? 20.0 : again) ? 42.0 : 20.0;
+		return d0 < limit;
+	}
+
+	/** Distance from a point (relative to the hull centre, world axes) to the estimated hull surface. */
+	private double hullDistance(double rx, double ry, double rz) {
+		if (Double.isNaN(hullHeading)) {
+			// Never seen it move, so no idea how it lies: only the midships section is certain.
+			return Math.max(0, Math.sqrt(rx * rx + ry * ry + rz * rz) - HULL_C);
+		}
+		double sh = Math.sin(hullHeading), ch = Math.cos(hullHeading);
+		double f = Math.abs(rx * sh + ry * ch), r = Math.abs(rx * ch - ry * sh), u = Math.abs(rz);
+		double a2 = HULL_A * HULL_A, b2 = HULL_B * HULL_B, c2 = HULL_C * HULL_C;
+		if (f * f / a2 + r * r / b2 + u * u / c2 <= 1.0) {
+			return 0;
+		}
+		// Nearest point on the ellipsoid: root of the usual secular equation, by bisection.
+		double lo = 0, hi = HULL_A * Math.sqrt(f * f + r * r + u * u) + 1.0;
+		for (int i = 0; i < 40; i++) {
+			double t = 0.5 * (lo + hi);
+			double g = a2 * f * f / Geo.sq(t + a2) + b2 * r * r / Geo.sq(t + b2) + c2 * u * u / Geo.sq(t + c2);
+			if (g > 1.0) {
+				lo = t;
+			} else {
+				hi = t;
+			}
+		}
+		double t = 0.5 * (lo + hi);
+		double qf = a2 * f / (t + a2), qr = b2 * r / (t + b2), qu = c2 * u / (t + c2);
+		return Math.sqrt(Geo.sq(f - qf) + Geo.sq(r - qr) + Geo.sq(u - qu));
+	}
+
+	/** Smallest change of heading that keeps the next few hundred metres clear of land and shoals. */
+	private double landFreeOffset(Vec3 pos, double wanted, double px, double py) {
+		double keep = avoidOffset;
+		for (int i = 0; i <= 9; i++) {
+			double off = Math.toRadians(16) * i;
+			// Try the side already chosen first, so the weapon does not dither in front of an island.
+			double first = keep < 0 ? -off : off;
+			if (landFree(pos, wanted + first, px, py)) {
+				return first;
+			}
+			if (i > 0 && landFree(pos, wanted - first, px, py)) {
+				return -first;
+			}
+		}
+		return 0;
+	}
+
+	private boolean landFree(Vec3 pos, double heading, double tgtX, double tgtY) {
+		double sx = Math.sin(heading), sy = Math.cos(heading);
+		// What lies beyond the target does not matter, and a target in the shallows is still a target.
+		double reach = Math.min(330, Math.hypot(tgtX - pos.x(), tgtY - pos.y()) + 20);
+		for (double d = 30; d <= reach; d += 30) {
+			double px = pos.x() + sx * d, py = pos.y() + sy * d;
+			boolean atTarget = Math.hypot(px - tgtX, py - tgtY) < 160;
+			if (terrain.elevationAt(px, py) > (atTarget ? -4.5 : -16)) {
+				return false;
+			}
+			if (area != null && area.distanceToBoundary(px, py) < 60) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/** Fin command (-1..1) that produces the wanted lift coefficient. */
@@ -274,7 +521,7 @@ public class Fable52Torpedo implements TorpedoController {
 	}
 
 	private void absorbReturns(List<SonarContact> returns, Vec3 pos, long tick, double dt) {
-		double tAge = (tick - targetTick) * dt;
+		double tAge = Math.min((tick - targetTick) * dt, COAST_SECONDS);
 		double ptx = tx + tvx * tAge, pty = ty + tvy * tAge;
 		double oAge = (tick - ownerTick) * dt;
 		double pox = ox + ovx * oAge, poy = oy + ovy * oAge;
@@ -298,7 +545,7 @@ public class Fable52Torpedo implements TorpedoController {
 			double dTrack = Math.hypot(echoX - ptx, echoY - pty);
 			double dLast = Math.hypot(echoX - lastFixX, echoY - lastFixY);
 			double reach = noise + (lastFixTick < 0 ? briefingError : 0) + SUB_TOP_SPEED * sinceTarget;
-			double asT = (dTrack < tGate && dLast < reach) ? dTrack / tGate : Double.MAX_VALUE;
+			double asT = dLast < reach ? dTrack / tGate : Double.MAX_VALUE;
 			double dOwner = Math.hypot(echoX - pox, echoY - poy);
 			double asO = dOwner < oGate ? dOwner / oGate : Double.MAX_VALUE;
 			if (asT < tCost) {
@@ -344,27 +591,71 @@ public class Fable52Torpedo implements TorpedoController {
 		if (tAsOwner < Double.MAX_VALUE && tAsOwner < 2.0 * tCost) {
 			return;
 		}
+		// Nor may the echo lie where the launcher could have gone since it was last placed, unless
+		// this very ping shows the launcher somewhere else.
+		if (oBest == null || oCost == Double.MAX_VALUE) {
+			double couldReach = 25 + 0.04 * tBest.range() + 16.0 * sinceOwner + 40;
+			if (Math.hypot(tBestX - pox, tBestY - poy) < couldReach
+					|| Math.hypot(tBestX - ox, tBestY - oy) < couldReach) {
+				return;
+			}
+		}
 		hx[hHead] = tBestX;
 		hy[hHead] = tBestY;
 		ht[hHead] = tick;
+		hr[hHead] = tBest.range();
 		hHead = (hHead + 1) % HISTORY;
 		hCount = Math.min(hCount + 1, HISTORY);
 		fixes++;
 		lastFixTick = tick;
 		lastFixX = tBestX;
 		lastFixY = tBestY;
-		if (Double.isFinite(tBest.estimatedDepth())) {
+		double depth = Double.isFinite(tBest.estimatedDepth()) ? tBest.estimatedDepth() : Double.NaN;
+		hz[(hHead - 1 + HISTORY) % HISTORY] = depth;
+		if (!Double.isNaN(depth)) {
 			double w = fixes == 1 ? 1.0 : Geo.clamp(60.0 / Math.max(tBest.range(), 1), 0.08, 0.7);
-			tz += w * (tBest.estimatedDepth() - tz);
+			double carried = tz + tvz * Math.min((tick - targetTick) * dt, 5.0);
+			tz = carried + w * (depth - carried);
 		}
 		fitTrack(tick, tBest.range(), dt, tBestX, tBestY);
+	}
+
+	/** Depth and depth rate from the same echoes, weighted the same way. */
+	private void fitDepth(long tick, double dt, double window) {
+		int n = 0;
+		double sw = 0, st = 0, sz = 0, stt = 0, stz = 0;
+		for (int i = 0; i < hCount; i++) {
+			int idx = (hHead - 1 - i + HISTORY) % HISTORY;
+			double t = (ht[idx] - tick) * dt;
+			if (-t > 12.0) {
+				break;
+			}
+			if (Double.isNaN(hz[idx])) {
+				continue;
+			}
+			double w = 1.0 / Geo.sq(Math.max(0.5, 0.02 * hr[idx]));
+			n++;
+			sw += w;
+			st += w * t;
+			sz += w * hz[idx];
+			stt += w * t * t;
+			stz += w * t * hz[idx];
+		}
+		double den = sw * stt - st * st;
+		if (n >= 4 && den > 1e-9 * sw * sw) {
+			double vz = Geo.clamp((sw * stz - st * sz) / den, -6.0, 6.0);
+			tvz = n >= 8 ? vz : 0.5 * vz; // from a handful of echoes it is a hint, not a measurement
+			tz = (sz - vz * st) / sw;
+		} else {
+			tvz = 0;
+		}
 	}
 
 	/** Least-squares straight track through the recent fixes; longer memory at long range. */
 	private void fitTrack(long tick, double range, double dt, double fixX, double fixY) {
 		double window = Geo.clamp(range / 60.0, 5.0, 30.0);
 		int n = 0;
-		double st = 0, sx = 0, sy = 0, stt = 0, stx = 0, sty = 0;
+		double sw = 0, st = 0, sx = 0, sy = 0, stt = 0, stx = 0, sty = 0;
 		double oldest = 0;
 		for (int i = 0; i < hCount; i++) {
 			int idx = (hHead - 1 - i + HISTORY) % HISTORY;
@@ -372,18 +663,21 @@ public class Fable52Torpedo implements TorpedoController {
 			if (-t > window) {
 				break;
 			}
+			// An echo is as good as the range it was taken at: close in, the latest ones decide.
+			double w = 1.0 / Geo.sq(Math.max(1.0, 0.025 * hr[idx]));
 			n++;
 			oldest = -t;
-			st += t;
-			sx += hx[idx];
-			sy += hy[idx];
-			stt += t * t;
-			stx += t * hx[idx];
-			sty += t * hy[idx];
+			sw += w;
+			st += w * t;
+			sx += w * hx[idx];
+			sy += w * hy[idx];
+			stt += w * t * t;
+			stx += w * t * hx[idx];
+			sty += w * t * hy[idx];
 		}
-		double den = n * stt - st * st;
-		if (n >= 4 && den > 1e-6 && oldest >= 3.0) {
-			double vx = (n * stx - st * sx) / den, vy = (n * sty - st * sy) / den;
+		double den = sw * stt - st * st;
+		if (n >= 4 && den > 1e-9 * sw * sw && oldest >= 3.0) {
+			double vx = (sw * stx - st * sx) / den, vy = (sw * sty - st * sy) / den;
 			double v = Math.hypot(vx, vy);
 			if (v > 16.0) {
 				vx *= 16.0 / v;
@@ -391,8 +685,12 @@ public class Fable52Torpedo implements TorpedoController {
 			}
 			tvx = vx;
 			tvy = vy;
-			tx = (sx - vx * st) / n;
-			ty = (sy - vy * st) / n;
+			tx = (sx - vx * st) / sw;
+			ty = (sy - vy * st) / sw;
+			if (v > 2.0) {
+				hullHeading = Math.atan2(vx, vy);
+			}
+			fitDepth(tick, dt, window);
 		} else {
 			// Too little history for a velocity: keep the briefed one, take the position.
 			tx = fixX;

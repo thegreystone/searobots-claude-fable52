@@ -35,12 +35,15 @@ final class EnemyTrack {
 		vx = vy = 0;
 	}
 
+	/** A track is carried forward only so long: after that he may have done anything. */
+	private static final double TRACK_COAST = 60.0;
+
 	double px(long tick) {
-		return x + vx * (tick - epoch) * 0.02;
+		return x + vx * Math.min((tick - epoch) * 0.02, TRACK_COAST);
 	}
 
 	double py(long tick) {
-		return y + vy * (tick - epoch) * 0.02;
+		return y + vy * Math.min((tick - epoch) * 0.02, TRACK_COAST);
 	}
 
 	double speed() {
@@ -58,6 +61,24 @@ final class EnemyTrack {
 	/** True when the track has a velocity worth aiming with. */
 	boolean hasVelocity() {
 		return steadyFixes >= 3;
+	}
+
+	/** A position known without any history behind it: our weapon has just gone off against his hull. */
+	void placeAt(long tick, double fx, double fy, double range) {
+		hx[0] = fx;
+		hy[0] = fy;
+		ht[0] = tick;
+		head = 1;
+		count = 1;
+		fixes++;
+		steadyFixes = 2;
+		lastFixTick = tick;
+		lastFixRange = range;
+		x = fx;
+		y = fy;
+		vx = vy = 0;
+		epoch = tick;
+		valid = true;
 	}
 
 	void addFix(long tick, double fx, double fy, double fz, double range) {
