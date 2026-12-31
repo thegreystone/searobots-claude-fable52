@@ -112,6 +112,16 @@ final class Helm {
 		return Math.min(w, wMax * 0.97) * Math.signum(err);
 	}
 
+	/** Bends a heading inward near the edge of the battle area: the closer, the more. */
+	private static double keepInside(double heading, double inward, double edge) {
+		double allowed = Math.toRadians(edge < 140 ? 25 : (edge < 260 ? 55 : 55 + (edge - 260) / 260.0 * 50));
+		double off = Geo.wrap(heading - inward);
+		if (Math.abs(off) > allowed) {
+			return Geo.norm(inward + Math.signum(off) * allowed);
+		}
+		return heading;
+	}
+
 	/** Heading error honouring a forced turn direction (go the long way round if told to). */
 	private static double turnError(double heading, double wanted, int forced) {
 		double err = Geo.diff(heading, wanted);
@@ -160,16 +170,13 @@ final class Helm {
 		// the boat outward: the closer to the edge, the more the heading is bent inward. A boat
 		// needs a few hundred metres to turn, so this starts well before the edge.
 		double edge = area.distanceToBoundary(pos.x(), pos.y());
+		double inward = Double.NaN;
 		if (edge < 520) {
 			double gx = area.distanceToBoundary(pos.x() + 10, pos.y()) - area.distanceToBoundary(pos.x() - 10, pos.y());
 			double gy = area.distanceToBoundary(pos.x(), pos.y() + 10) - area.distanceToBoundary(pos.x(), pos.y() - 10);
 			if (Math.hypot(gx, gy) > 1e-6) {
-				double inward = Math.atan2(gx, gy);
-				double allowed = Math.toRadians(edge < 260 ? 55 : 55 + (edge - 260) / 260.0 * 50);
-				double off = Geo.wrap(heading - inward);
-				if (Math.abs(off) > allowed) {
-					heading = Geo.norm(inward + Math.signum(off) * allowed);
-				}
+				inward = Math.atan2(gx, gy);
+				heading = keepInside(heading, inward, edge);
 				if (edge < 260) {
 					speed = Math.max(speed, 6.0);
 				}
@@ -248,6 +255,10 @@ final class Helm {
 			}
 		}
 		terrainAlarm = backingOff;
+		if (!Double.isNaN(inward)) {
+			// Whatever the terrain logic above has decided: the edge of the area has the last word.
+			heading = keepInside(heading, inward, edge);
+		}
 		double zCmd = Geo.clamp(Math.max(depth, ceilingNow), DEEPEST, SHALLOWEST);
 
 		// ── Speed ──

@@ -340,7 +340,7 @@ public class Fable52Submarine implements SubmarineController {
 			double blind = enemy.fixAgeSeconds(tick);
 			boolean unseen = blind > 8.0;
 			if (tick - escapeCheckedTick >= 150) {
-				double creep = unseen ? Math.min(7.0 * blind, range * 0.5) : 0;
+				double creep = unseen ? Math.min(11.0 * blind, range * 0.5) : 0;
 				assessEscape(ex - Math.sin(bearing) * creep, ey - Math.cos(bearing) * creep, bearing, range - creep,
 						enemyDry, unseen ? 14.0 : 7.0);
 				escapeCheckedTick = tick;
@@ -364,7 +364,7 @@ public class Fable52Submarine implements SubmarineController {
 				if (Double.isNaN(wantHeading)) {
 					wantHeading = clearHeading(bearing + Math.PI, 800);
 				}
-				wantSpeed = 13.5;
+				wantSpeed = Helm.MAX_SPEED;
 			} else if (dry) {
 				// Nothing left to shoot with: stay alive, stay away.
 				mode = "DRY";
