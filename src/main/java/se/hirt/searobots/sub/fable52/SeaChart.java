@@ -34,6 +34,21 @@ final class SeaChart {
 	private final float[] deepest;
 	/** 0 = blocked, otherwise traversal cost multiplier >= 1. */
 	private final float[] cost;
+	/**
+	 * As {@link #cost}, but for a boat running for its life: shoal water costs it little more than
+	 * time.
+	 */
+	private final float[] runCost;
+	/**
+	 * Shoal water: too shallow to fight in, but the helm can take the boat across it (it draws the
+	 * line at a floor of -48 m). A cell counts as such if its own floor is below the first figure
+	 * and nothing next to it rises above the second.
+	 */
+	static final double SHOAL_FLOOR = -58.0;
+	static final double SHOAL_NEIGHBOUR_FLOOR = -50.0;
+	/** Cost of shoal water for ordinary navigation: crossed only when there is no way round. */
+	static final float SHOAL_COST = 12f;
+	static final float RUN_COST = 2.2f;
 	/** 0 = blocked, otherwise the id of the connected body of passable water the cell belongs to. */
 	private final int[] region;
 	/** Distance (m) from each cell to the nearest shoal, island or edge of the battle area. */
@@ -66,6 +81,7 @@ final class SeaChart {
 		deepest = new float[total];
 		ceiling = new float[total];
 		cost = new float[total];
+		runCost = new float[total];
 		region = new int[total];
 		room = new float[total];
 		g = new float[total];
@@ -126,7 +142,9 @@ final class SeaChart {
 				double edge = area.distanceToBoundary(cx, cy);
 				float ceil = ceiling[i];
 				if (edge < BOUNDARY_BLOCK || ceil > BLOCK_FLOOR) {
-					cost[i] = 0;
+					boolean shoal = edge >= BOUNDARY_BLOCK && ownCeiling[i] <= SHOAL_FLOOR
+							&& ceil <= SHOAL_NEIGHBOUR_FLOOR;
+					cost[i] = shoal ? SHOAL_COST : 0;
 					continue;
 				}
 				double k = 1.0;
@@ -192,9 +210,16 @@ final class SeaChart {
 		}
 		// Tight water is unattractive to plan through even where it is deep.
 		for (int i = 0; i < n * n; i++) {
-			if (cost[i] > 0 && room[i] < TIGHT_ROOM) {
+			if (cost[i] > 0 && cost[i] < SHOAL_COST && room[i] < TIGHT_ROOM) {
 				double f = 1.0 - room[i] / TIGHT_ROOM;
 				cost[i] += (float) (1.2 * f * f);
+			}
+		}
+
+		for (int r = 0; r < n; r++) {
+			for (int c = 0; c < n; c++) {
+				int i = r * n + c;
+				runCost[i] = cost[i] >= SHOAL_COST ? RUN_COST : cost[i];
 			}
 		}
 
@@ -268,15 +293,68 @@ final class SeaChart {
 		return c >= 0 && c < n && r >= 0 && r < n;
 	}
 
-	/** True if a submarine may be at this position according to the chart. */
+	/** True if the position is in water deep enough to fight in. */
 	boolean passable(double x, double y) {
 		int c = col(x), r = row(y);
-		return inGrid(c, r) && cost[r * n + c] > 0;
+		return inGrid(c, r) && cost[r * n + c] > 0 && cost[r * n + c] < SHOAL_COST;
 	}
 
 	float costAt(double x, double y) {
 		int c = col(x), r = row(y);
 		return inGrid(c, r) ? cost[r * n + c] : 0;
+	}
+
+	/** Cost of the cell for a boat that is running from a weapon (0 = cannot be crossed even then). */
+	float runCostAt(double x, double y) {
+		int c = col(x), r = row(y);
+		return inGrid(c, r) ? runCost[r * n + c] : 0;
+	}
+
+	/** As {@link #clearLine}, for a boat that is running from a weapon. */
+	boolean clearRun(double x0, double y0, double x1, double y1, float maxCost) {
+		double dx = x1 - x0, dy = y1 - y0;
+		double dist = Math.hypot(dx, dy);
+		int steps = Math.max(1, (int) Math.ceil(dist / (CELL * 0.5)));
+		for (int i = 0; i <= steps; i++) {
+			double t = (double) i / steps;
+			float k = runCostAt(x0 + dx * t, y0 + dy * t);
+			if (k == 0 || k > maxCost) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** Index of the nearest cell a fleeing boat can be in, or -1 if there is none. */
+	int nearestRunnable(double x, double y) {
+		int c0 = Math.clamp(col(x), 0, n - 1), r0 = Math.clamp(row(y), 0, n - 1);
+		if (runCost[r0 * n + c0] > 0) {
+			return r0 * n + c0;
+		}
+		for (int radius = 1; radius < n; radius++) {
+			int best = -1;
+			double bestD = Double.MAX_VALUE;
+			for (int dr = -radius; dr <= radius; dr++) {
+				for (int dc = -radius; dc <= radius; dc++) {
+					if (Math.abs(dr) != radius && Math.abs(dc) != radius) {
+						continue;
+					}
+					int r = r0 + dr, c = c0 + dc;
+					if (!inGrid(c, r) || runCost[r * n + c] == 0) {
+						continue;
+					}
+					double d = Math.hypot(cellX(c) - x, cellY(r) - y) * runCost[r * n + c];
+					if (d < bestD) {
+						bestD = d;
+						best = r * n + c;
+					}
+				}
+			}
+			if (best >= 0) {
+				return best;
+			}
+		}
+		return -1;
 	}
 
 	/** Shallowest floor in the neighbourhood of the position (conservative). */
@@ -473,7 +551,8 @@ final class SeaChart {
 			// Extend as far as the line of sight allows.
 			for (int cand = 0; cand < anchor - 1; cand++) {
 				int idx = rawPath[cand];
-				float limit = Math.max(cost[idx], costAt(ax, ay)) + 0.6f;
+				// Shoal water is crossed cell by cell along the planned line, never cut across.
+				float limit = Math.min(7f, Math.max(cost[idx], costAt(ax, ay)) + 0.6f);
 				if (clearLine(ax, ay, cellX(idx % n), cellY(idx / n), limit)) {
 					next = cand;
 					break;

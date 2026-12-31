@@ -26,13 +26,43 @@ final class WeaponPlot {
 		double closing = Double.NaN;
 		int sightings;
 		int misses;
+		/** How long this kind of weapon runs under power. */
+		double endurance;
+		/** The last few places it was seen at: one fix to the next is too rough to tell speed by. */
+		final double[] pastX = new double[4];
+		final double[] pastY = new double[4];
+		final long[] pastTick = new long[4];
+		int past;
+
+		void remember(long now, double fx, double fy) {
+			pastX[past & 3] = fx;
+			pastY[past & 3] = fy;
+			pastTick[past & 3] = now;
+			past++;
+		}
+
+		/** Speed made good over the last ten seconds or more; NaN if not seen for that long yet. */
+		double madeGood() {
+			if (past < 3) {
+				return Double.NaN;
+			}
+			int newest = (past - 1) & 3, oldest = past >= 4 ? past & 3 : 0;
+			double span = (pastTick[newest] - pastTick[oldest]) * 0.02;
+			if (span < 9.0 || span > 40.0) {
+				return Double.NaN;
+			}
+			return Math.hypot(pastX[newest] - pastX[oldest], pastY[newest] - pastY[oldest]) / span;
+		}
 
 		double fuelLeft(long now) {
-			double nominal = (own ? Engagement.OWN_FUEL : Engagement.TORPEDO_FUEL) - (now - launchTick) * 0.02;
+			double nominal = endurance - (now - launchTick) * 0.02;
 			// What it does counts for more than what the book says: a weapon seen making way at
 			// speed is under power, however long it has been out.
 			if (sightings >= 2 && (now - tick) * 0.02 < 12) {
-				double v = Math.hypot(vx, vy);
+				double v = madeGood();
+				if (Double.isNaN(v)) {
+					v = Math.hypot(vx, vy);
+				}
 				if (v > 17.0) {
 					return Math.max(nominal, 30.0);
 				}
@@ -53,6 +83,8 @@ final class WeaponPlot {
 	}
 
 	final Weapon[] weapons = new Weapon[MAX];
+	/** How long the enemy's weapons run under power: the book figure until one is seen to do better. */
+	double hostileEndurance = Engagement.TORPEDO_FUEL;
 	private int pendingOwn;
 	private long ownLaunchTick = -1;
 	private double ownLaunchX, ownLaunchY;
@@ -69,6 +101,7 @@ final class WeaponPlot {
 		}
 		pendingOwn = 0;
 		ownLaunchTick = -1;
+		hostileEndurance = Engagement.TORPEDO_FUEL;
 	}
 
 	void noteOwnLaunch(long tick, double x, double y) {
@@ -120,6 +153,18 @@ final class WeaponPlot {
 			best.tick = tick;
 			best.sightings++;
 			best.misses = 0;
+			best.remember(tick, x, y);
+			double age = (tick - best.launchTick) * 0.02;
+			if (!best.own && age > hostileEndurance + 14 && best.madeGood() > 16.5) {
+				// Still driving long after the book says it should have stopped: his weapons have
+				// longer legs than that, all of them.
+				hostileEndurance = Math.min(420.0, age + 45.0);
+				for (Weapon w : weapons) {
+					if (w.live && !w.own) {
+						w.endurance = Math.max(w.endurance, hostileEndurance);
+					}
+				}
+			}
 			return;
 		}
 		Weapon slot = null;
@@ -142,11 +187,14 @@ final class WeaponPlot {
 		slot.closing = Double.NaN;
 		slot.sightings = 1;
 		slot.misses = 0;
+		slot.past = 0;
+		slot.remember(tick, x, y);
 		double sinceLaunch = ownLaunchTick < 0 ? 1e9 : (tick - ownLaunchTick) * 0.02;
 		slot.own = pendingOwn > 0 && sinceLaunch < 16
 				&& Math.hypot(x - ownLaunchX, y - ownLaunchY) < 26 * sinceLaunch + 130;
 		slot.hostile = false;
 		slot.launchTick = tick;
+		slot.endurance = slot.own ? Engagement.OWN_FUEL : hostileEndurance;
 		if (slot.own) {
 			pendingOwn--;
 			slot.launchTick = ownLaunchTick;

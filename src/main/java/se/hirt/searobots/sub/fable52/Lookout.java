@@ -17,6 +17,9 @@ final class Lookout {
 	private static final double TARGET_DEPTH = -70.0;
 	/** Depth of the sound line to a boat that rides high over shoal water. */
 	private static final double HIGH_LINE = -8.0;
+	/** Depth of the sound line to a boat lying deep in a basin: more rock gets in its way. */
+	private static final double DEEP_LINE = -105.0;
+	private static final double DEEP_WATER = -135.0;
 
 	private final SeaChart chart;
 	private final long[] seen;
@@ -36,7 +39,7 @@ final class Lookout {
 		for (int ray = 0; ray < RAYS; ray++) {
 			double h = ray * (Geo.TWO_PI / RAYS);
 			double sx = Math.sin(h), sy = Math.cos(h);
-			double loss = 0, lossHigh = 0;
+			double loss = 0, lossHigh = 0, lossDeep = 0;
 			double line = Math.max(z, TARGET_DEPTH) - 15;
 			for (double d = 0; d <= maxRange; d += SeaChart.CELL) {
 				double px = x + sx * d, py = y + sy * d;
@@ -48,7 +51,10 @@ final class Lookout {
 				// over a shoal (or aground on a beach) rides high instead: it is judged along a line
 				// just under the surface, which only land and reefs interrupt.
 				double floor = chart.ownCeilingAt(px, py);
-				if (floor <= line ? loss <= BUDGET_DB : lossHigh <= BUDGET_DB) {
+				// Where the water is deep he may be lying deep: only a line that reaches down there
+				// counts as having looked.
+				boolean deep = chart.deepestAt(px, py) < DEEP_WATER;
+				if (floor <= line ? (deep ? lossDeep : loss) <= BUDGET_DB : lossHigh <= BUDGET_DB) {
 					seen[r * n + c] = tick;
 				}
 				if (floor > line) {
@@ -56,6 +62,9 @@ final class Lookout {
 				}
 				if (floor > HIGH_LINE) {
 					lossHigh += floor >= 0 ? 300 : 150.0 * Math.min((floor - HIGH_LINE) / 50.0, 1.0);
+				}
+				if (floor > DEEP_LINE) {
+					lossDeep += floor >= 0 ? 300 : 150.0 * Math.min((floor - DEEP_LINE) / 50.0, 1.0);
 				}
 				if (loss > BUDGET_DB && lossHigh > BUDGET_DB) {
 					break;

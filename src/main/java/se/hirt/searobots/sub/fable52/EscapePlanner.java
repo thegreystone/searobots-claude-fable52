@@ -120,7 +120,7 @@ final class EscapePlanner {
 		double spoolUp = Geo.sq(Math.max(0, run - Math.max(speed, 0))) / (0.8 * run);
 		searchId++;
 		heapSize = 0;
-		int start = chart.nearestPassable(x, y);
+		int start = chart.nearestRunnable(x, y);
 		if (start < 0) {
 			return false;
 		}
@@ -137,7 +137,7 @@ final class EscapePlanner {
 		for (int k = 0; k < SEED_DIRECTIONS; k++) {
 			double h = heading + k * (Geo.TWO_PI / SEED_DIRECTIONS);
 			double px = x + Math.sin(h) * SEED_RADIUS, py = y + Math.cos(h) * SEED_RADIUS;
-			if (!chart.clearLine(x, y, px, py, 100f)) {
+			if (!chart.clearRun(x, y, px, py, 100f)) {
 				continue;
 			}
 			double turn = Math.abs(Geo.wrap(h - heading));
@@ -172,7 +172,7 @@ final class EscapePlanner {
 				goal = cur;
 				break;
 			}
-			float costHere = chart.costAt(cx, cy);
+			float costHere = chart.runCostAt(cx, cy);
 			for (int dr = -1; dr <= 1; dr++) {
 				for (int dc = -1; dc <= 1; dc++) {
 					if (dr == 0 && dc == 0) {
@@ -183,7 +183,7 @@ final class EscapePlanner {
 						continue;
 					}
 					double nx = chart.cellX(nc), ny = chart.cellY(nr);
-					float k = chart.costAt(nx, ny);
+					float k = chart.runCostAt(nx, ny);
 					if (k == 0) {
 						continue;
 					}
@@ -224,7 +224,7 @@ final class EscapePlanner {
 			int next = anchor - 1;
 			for (int cand = 0; cand < anchor - 1; cand++) {
 				int idx = chain[cand];
-				if (chart.clearLine(ax, ay, chart.cellX(idx % n), chart.cellY(idx / n), 3.0f)) {
+				if (chart.clearRun(ax, ay, chart.cellX(idx % n), chart.cellY(idx / n), 3.0f)) {
 					next = cand;
 					break;
 				}
