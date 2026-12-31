@@ -300,14 +300,18 @@ public class Fable52Submarine implements SubmarineController {
 			// ── Search: nothing on the plot (or nothing left to shoot at) ──
 			mode = enemyDead ? "DONE" : "SEARCH";
 			evadeRouteValid = false;
-			if (tick > searchUntil || !lookout.haveGoal
-					|| Math.hypot(lookout.goalX - x, lookout.goalY - y) < 350) {
+			if (lookout.haveGoal && Math.hypot(lookout.goalX - x, lookout.goalY - y) < 350) {
+				lookout.arrived(tick);
+			}
+			// A goal is held until it is reached, or the pings made on the way have seen what it was
+			// chosen for: going somewhere else every few minutes never gets to the far basins.
+			if (tick > searchUntil || !lookout.haveGoal || (tick % 500 == 0 && lookout.goalFaded(tick))) {
 				boolean hint = enemy.valid && !enemyDead;
 				boolean wary = hint && enemyLaunched < config.torpedoCount();
 				// Keep clear of where he was last seen only while that still says where he is.
 				double keepOut = wary ? Geo.clamp(3000 - 12 * (enemy.fixAgeSeconds(tick) - 75), 0, 3000) : 0;
 				lookout.chooseGoal(tick, x, y, enemy.x, enemy.y, hint, keepOut);
-				searchUntil = tick + 50 * 150;
+				searchUntil = tick + (long) (50 * (wary ? 150 : 120 + lookout.goalDistance / 8.0));
 			}
 			wantHeading = lookout.haveGoal ? navigate(lookout.goalX, lookout.goalY) : heading;
 			wantSpeed = enemyDead ? 4.0 : 12.0;

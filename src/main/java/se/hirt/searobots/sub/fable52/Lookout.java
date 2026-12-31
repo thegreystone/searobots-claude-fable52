@@ -78,49 +78,82 @@ final class Lookout {
 		java.util.Arrays.fill(seen, Long.MIN_VALUE / 4);
 	}
 
+	/** Ticks after which a look into a cell tells nothing any more. */
+	private static final double AGE_FULL = 50 * 900.0;
+	private static final int WINDOW = 15;
+	/** What the goal was worth when it was chosen. */
+	private double goalWorth;
+	/** How far away by sea the goal was when it was chosen. */
+	double goalDistance;
+
+	/** How much a fresh look at the water around a chart cell is worth: old looks count for little. */
+	private double worth(long tick, int c, int r) {
+		int n = chart.n;
+		double sum = 0;
+		for (int dr = -WINDOW; dr <= WINDOW; dr += 5) {
+			for (int dc = -WINDOW; dc <= WINDOW; dc += 5) {
+				int rr = r + dr, cc = c + dc;
+				if (rr < 0 || rr >= n || cc < 0 || cc >= n) {
+					continue;
+				}
+				double wx = chart.cellX(cc), wy = chart.cellY(rr);
+				if (chart.deepestAt(wx, wy) > -5 || chart.area.distanceToBoundary(wx, wy) < 0) {
+					continue; // dry land or outside: nobody there
+				}
+				double age = (tick - seen[rr * n + cc]) / AGE_FULL;
+				sum += age >= 1 ? 1 : age * age;
+			}
+		}
+		return sum;
+	}
+
+	/** We are at the goal: what cannot be seen from here is not going to be seen from here. */
+	void arrived(long tick) {
+		if (!haveGoal) {
+			return;
+		}
+		int n = chart.n;
+		int c = chart.col(goalX), r = chart.row(goalY);
+		for (int rr = Math.max(0, r - WINDOW - 2); rr <= Math.min(n - 1, r + WINDOW + 2); rr++) {
+			for (int cc = Math.max(0, c - WINDOW - 2); cc <= Math.min(n - 1, c + WINDOW + 2); cc++) {
+				seen[rr * n + cc] = tick;
+			}
+		}
+		haveGoal = false;
+	}
+
+	/** True if pings made on the way have meanwhile looked at most of what the goal was chosen for. */
+	boolean goalFaded(long tick) {
+		return haveGoal && worth(tick, chart.col(goalX), chart.row(goalY)) < 0.35 * goalWorth;
+	}
+
 	/**
-	 * Picks the reachable place from which the most stale water can be seen, preferring ones close
-	 * by and (if given) close to where the enemy was last known to be - but, if {@code keepOut} is
-	 * set, no closer to that spot than that.
+	 * Picks the reachable place from which the most unseen water can be looked at for the least
+	 * travelling, preferring (if given) ones close to where the enemy was last known to be - but,
+	 * if {@code keepOut} is set, no closer to that spot than that.
 	 */
 	void chooseGoal(long tick, double x, double y, double hintX, double hintY, boolean hint, double keepOut) {
 		int n = chart.n;
-		int home = chart.regionAt(x, y);
 		double best = -1;
-		long staleAfter = 50L * 240;
+		chart.flood(x, y);
 		for (int r = 2; r < n - 2; r += 5) {
 			for (int c = 2; c < n - 2; c += 5) {
 				double cx = chart.cellX(c), cy = chart.cellY(r);
-				if (!chart.passable(cx, cy) || (home != 0 && chart.regionAt(cx, cy) != home)) {
+				if (!chart.passable(cx, cy)) {
 					continue;
 				}
-				double dist = Math.hypot(cx - x, cy - y);
+				double dist = chart.seaDistance(cx, cy);
 				if (dist < 500) {
-					continue;
+					continue; // out of reach, or right here
 				}
 				if (hint && keepOut > 0 && Math.hypot(cx - hintX, cy - hintY) < keepOut) {
 					continue; // do not go looking for him inside his own firing range
 				}
-				int stale = 0;
-				for (int dr = -15; dr <= 15; dr += 5) {
-					for (int dc = -15; dc <= 15; dc += 5) {
-						int rr = r + dr, cc = c + dc;
-						if (rr < 0 || rr >= n || cc < 0 || cc >= n) {
-							continue;
-						}
-						double wx = chart.cellX(cc), wy = chart.cellY(rr);
-						if (chart.deepestAt(wx, wy) > -5 || chart.area.distanceToBoundary(wx, wy) < 0) {
-							continue; // dry land or outside: nobody there
-						}
-						if (tick - seen[rr * n + cc] > staleAfter) {
-							stale++;
-						}
-					}
-				}
-				if (stale == 0) {
+				double value = worth(tick, c, r);
+				if (value < 0.5) {
 					continue;
 				}
-				double score = stale / (dist + 1200.0);
+				double score = value / (dist + 1500.0);
 				if (hint) {
 					score *= 1.0 + 2500.0 / (Math.hypot(cx - hintX, cy - hintY) + 1200.0);
 				}
@@ -128,6 +161,8 @@ final class Lookout {
 					best = score;
 					goalX = cx;
 					goalY = cy;
+					goalWorth = value;
+					goalDistance = dist;
 				}
 			}
 		}

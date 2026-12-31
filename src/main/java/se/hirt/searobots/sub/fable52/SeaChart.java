@@ -575,6 +575,62 @@ final class SeaChart {
 		return true;
 	}
 
+	private int floodId = -1;
+
+	/**
+	 * Works out how far it is by sea from the given position to every cell that can be reached;
+	 * {@link #seaDistance} reads the result until the next route is planned.
+	 */
+	void flood(double startX, double startY) {
+		int start = nearestPassable(startX, startY);
+		searchId++;
+		floodId = searchId;
+		heapSize = 0;
+		if (start < 0) {
+			return;
+		}
+		g[start] = 0;
+		stamp[start] = searchId;
+		push(start, 0);
+		while (heapSize > 0) {
+			float key = heapKey[0];
+			int cur = pop();
+			float gCur = g[cur];
+			if (key > gCur + 1e-3f) {
+				continue; // stale entry
+			}
+			int cc = cur % n, cr = cur / n;
+			for (int dr = -1; dr <= 1; dr++) {
+				for (int dc = -1; dc <= 1; dc++) {
+					int nc = cc + dc, nr = cr + dr;
+					if ((dr == 0 && dc == 0) || nc < 0 || nc >= n || nr < 0 || nr >= n) {
+						continue;
+					}
+					int ni = nr * n + nc;
+					float k = cost[ni];
+					if (k == 0) {
+						continue;
+					}
+					float tentative = gCur + ((dr != 0 && dc != 0) ? 1.4142f : 1f) * (k + cost[cur]) * 0.5f;
+					if (stamp[ni] != searchId || tentative < g[ni]) {
+						stamp[ni] = searchId;
+						g[ni] = tentative;
+						push(ni, tentative);
+					}
+				}
+			}
+		}
+	}
+
+	/** Distance by sea (metres, shoal water counted long) found by the last flood; -1 if out of reach. */
+	double seaDistance(double x, double y) {
+		int c = col(x), r = row(y);
+		if (!inGrid(c, r) || searchId != floodId || stamp[r * n + c] != floodId) {
+			return -1;
+		}
+		return g[r * n + c] * CELL;
+	}
+
 	private float heuristic(int c, int r, int gc, int gr) {
 		int dc = Math.abs(c - gc), dr = Math.abs(r - gr);
 		return Math.max(dc, dr) + 0.4142f * Math.min(dc, dr);
