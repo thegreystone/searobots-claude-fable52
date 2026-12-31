@@ -62,6 +62,11 @@ final class Helm {
 	private long backOffSince;
 	private double backOffHeading = Double.NaN;
 
+	// Route the boat is being steered along, if any: the look-ahead follows it instead of assuming
+	// the heading wanted right now is held for a minute.
+	private double[] routeX, routeY;
+	private int routeFrom, routeTo;
+
 	/** True while the helm has taken over to get clear of terrain or the boundary. */
 	boolean terrainAlarm;
 	/** Shallowest depth the sea floor currently allows (for display and planning). */
@@ -72,6 +77,18 @@ final class Helm {
 		this.area = area;
 		this.chart = chart;
 		this.startingHp = startingHp;
+	}
+
+	/**
+	 * Tells the helm that the heading it is given next leads along a route (waypoints
+	 * {@code from..to-1}); call before {@link #drive}. Without it the helm looks ahead along the
+	 * heading alone.
+	 */
+	void alongRoute(double[] xs, double[] ys, int from, int to) {
+		routeX = xs;
+		routeY = ys;
+		routeFrom = from;
+		routeTo = to;
 	}
 
 	/** Steady-state yaw rate (rad/s) the rudder can hold at this speed and hull health. */
@@ -230,7 +247,10 @@ final class Helm {
 				int natural = forcedTurn != 0 ? forcedTurn : (Geo.diff(pose.heading(), heading) >= 0 ? 1 : -1);
 				predictPath(pos, pose.heading(), yawRate, v, heading, speed, controlFactor, -natural, driftX,
 						driftY);
-				if (predHazardTime > hazardA + 10) {
+				// With a weapon astern the long way round is only worth it when it is not much longer.
+				boolean worth = !urgent || forcedTurn != 0
+						|| Math.abs(Geo.diff(pose.heading(), heading)) > Math.toRadians(125);
+				if (predHazardTime > hazardA + 10 && worth) {
 					forcedTurn = -natural;
 					forcedTurnUntil = tick + 50 * 90;
 				} else {
@@ -400,6 +420,7 @@ final class Helm {
 			ballastCmd = ballastWanted;
 		}
 
+		routeX = routeY = null;
 		out.setEngineClutch(clutch);
 		out.setThrottle(throttle);
 		out.setRudder(rudder);
@@ -425,15 +446,26 @@ final class Helm {
 		double hazard = Double.MAX_VALUE;
 		double z0 = pos.z();
 		double dt = 1.0;
+		int leg = routeX != null && routeFrom < routeTo ? routeFrom : -1;
 		for (double t = dt; t <= 64.0; t += dt) {
 			if (t > 40) {
 				dt = 2.0;
 			}
 			double k = 92250.0 * speed * speed * controlFactor / (5.625e7 * (1 + 0.05 * speed * speed));
 			double wMax = k * CL_MAX;
+			if (leg >= 0) {
+				// Steer for the route as the boat itself will: one waypoint after the other.
+				while (leg < routeTo - 1 && Math.hypot(routeX[leg] - x, routeY[leg] - y) < 260) {
+					leg++;
+				}
+				if (Math.hypot(routeX[leg] - x, routeY[leg] - y) > 150) {
+					wanted = Geo.bearing(x, y, routeX[leg], routeY[leg]);
+				}
+			}
 			double err = turnError(h, wanted, forced);
 			if (Math.abs(Geo.diff(h, wanted)) < 0.3) {
 				err = Geo.diff(h, wanted);
+				forced = 0;
 			}
 			double wCmd = Geo.clamp(w + (TAU / 5.0) * (wantedRate(err, wMax) - w), -wMax, wMax);
 			w += (wCmd - w) * (dt / TAU);

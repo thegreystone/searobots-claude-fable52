@@ -100,6 +100,7 @@ public class Fable52Submarine implements SubmarineController {
 	private boolean evadeRouteValid;
 	/** Whether the route being run gets us clear, and if not, until when it keeps us ahead. */
 	private boolean evadeOk = true;
+	private boolean evadeDoomed;
 	private long evadePromise;
 	private final double[] runX = new double[48];
 	private final double[] runY = new double[48];
@@ -167,6 +168,7 @@ public class Fable52Submarine implements SubmarineController {
 		runLength = 0;
 		evadeRouteValid = false;
 		evadeOk = true;
+		evadeDoomed = false;
 	}
 
 	@Override
@@ -201,6 +203,7 @@ public class Fable52Submarine implements SubmarineController {
 			lookout.swept(tick, x, y, z); // an empty ping still says where he is not
 		}
 		readPassive(in);
+		plot.deadReckon(tick, x, y);
 		plot.expire(tick);
 		judgeLastSalvo();
 		if (salvoPeak > 0 && (tick - lastHostileEchoTick) > 50 * 200) {
@@ -238,7 +241,7 @@ public class Fable52Submarine implements SubmarineController {
 
 		double wantHeading, wantDepth = COMBAT_DEPTH, wantSpeed;
 		urgent = false;
-		boolean threatened = gatherThreats();
+		boolean threatened = gatherThreats(1e9);
 		boolean suspect = !threatened && tick < suspectUntil && enemy.valid;
 
 		if (threatened || suspect) {
@@ -247,7 +250,7 @@ public class Fable52Submarine implements SubmarineController {
 			if (suspect) {
 				// Heard but not yet placed: assume it has just left the enemy's tubes.
 				escape.clearThreats();
-				escape.addThreat(enemy.px(tick), enemy.py(tick), plot.hostileEndurance, TORPEDO_SPEED);
+				escape.addThreat(enemy.px(tick), enemy.py(tick), plot.legs(), TORPEDO_SPEED);
 			}
 			if (tick - evadePlannedTick >= 100 || !evadeRouteValid) {
 				boolean ok = escape.plan(x, y, heading, speed, hpRatio, 0.5, 5.0);
@@ -262,13 +265,22 @@ public class Fable52Submarine implements SubmarineController {
 				evadeOk = ok;
 				evadeRouteValid = true;
 				evadePlannedTick = tick;
+				// The route is laid for the longest legs his weapons could have. Whether to shoot as
+				// if there were nothing left to lose goes by the legs they are expected to have.
+				evadeDoomed = !ok;
+				if (!ok && threatened && plot.legs() > plot.hostileEndurance + 1) {
+					gatherThreats(plot.hostileEndurance);
+					evadeDoomed = !escape.plan(x, y, heading, speed, hpRatio, 0.5, 5.0);
+				}
 			}
 			if (!evadeOk) {
-				mode = "EVADE!";
+				mode = evadeDoomed ? "EVADE!" : "EVADE~";
 			}
 			wantHeading = followRun();
 			if (Double.isNaN(wantHeading)) {
 				wantHeading = fallbackFlee();
+			} else {
+				helm.alongRoute(runX, runY, runIndex, runLength);
 			}
 			wantSpeed = Helm.MAX_SPEED;
 			wantDepth = Geo.clamp(z, -200, -55);
@@ -283,7 +295,7 @@ public class Fable52Submarine implements SubmarineController {
 					assessedTick = tick;
 				}
 				considerFiring(out, ex, ey, Math.hypot(ex - x, ey - y), bearing,
-						enemyLaunched >= config.torpedoCount(), !evadeOk);
+						enemyLaunched >= config.torpedoCount(), evadeDoomed);
 			}
 		} else if (objectiveIndex < objectives.size()) {
 			// ── Mandatory navigation objectives ──
@@ -363,6 +375,8 @@ public class Fable52Submarine implements SubmarineController {
 				wantHeading = followRun();
 				if (Double.isNaN(wantHeading)) {
 					wantHeading = clearHeading(bearing + Math.PI, 800);
+				} else {
+					helm.alongRoute(runX, runY, runIndex, runLength);
 				}
 				wantSpeed = Helm.MAX_SPEED;
 			} else if (dry) {
@@ -489,7 +503,7 @@ public class Fable52Submarine implements SubmarineController {
 			}
 			weapons++;
 			plot.observe(tick, x, y, echoX(c), echoY(c), c.estimatedDepth(), enemy.px(tick), enemy.py(tick),
-					enemy.valid);
+					enemy.valid, c.estimatedSpeed());
 		}
 		// Count the enemy's magazine down. Only weapons that cannot be ours are counted, and each
 		// salvo by the most seen in one ping, so the count can run low but never high.
@@ -546,14 +560,14 @@ public class Fable52Submarine implements SubmarineController {
 	}
 
 	/** Loads every weapon that is coming our way into the escape planner. */
-	private boolean gatherThreats() {
+	private boolean gatherThreats(double legs) {
 		escape.clearThreats();
 		boolean any = false;
 		for (WeaponPlot.Weapon w : plot.weapons) {
 			if (!plot.isThreat(w, tick, x, y)) {
 				continue;
 			}
-			escape.addThreat(w.px(tick), w.py(tick), Math.max(w.fuelLeft(tick), 0), TORPEDO_SPEED);
+			escape.addThreat(w.px(tick), w.py(tick), Math.max(w.fuelLeft(tick, legs), 0), TORPEDO_SPEED);
 			any = true;
 		}
 		return any;
