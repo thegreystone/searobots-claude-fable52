@@ -112,9 +112,26 @@ final class Helm {
 		return Math.min(w, wMax * 0.97) * Math.signum(err);
 	}
 
-	/** Bends a heading inward near the edge of the battle area: the closer, the more. */
+	/** Distance from the edge of the battle area inside which the helm starts to mind it. */
+	private static final double EDGE_ZONE = 700.0;
+	private boolean edgeBrake;
+
+	/**
+	 * Bends a heading inward near the edge of the battle area: the closer, the more. The boat needs
+	 * the best part of a minute and several hundred metres to come about, so this starts early.
+	 */
 	private static double keepInside(double heading, double inward, double edge) {
-		double allowed = Math.toRadians(edge < 140 ? 25 : (edge < 260 ? 55 : 55 + (edge - 260) / 260.0 * 50));
+		double degrees;
+		if (edge < 140) {
+			degrees = 25;
+		} else if (edge < 260) {
+			degrees = 25 + (edge - 140) / 120.0 * 30;
+		} else if (edge < 400) {
+			degrees = 55 + (edge - 260) / 140.0 * 35;
+		} else {
+			degrees = 90 + (edge - 400) / (EDGE_ZONE - 400) * 25;
+		}
+		double allowed = Math.toRadians(degrees);
 		double off = Geo.wrap(heading - inward);
 		if (Math.abs(off) > allowed) {
 			return Geo.norm(inward + Math.signum(off) * allowed);
@@ -171,7 +188,7 @@ final class Helm {
 		// needs a few hundred metres to turn, so this starts well before the edge.
 		double edge = area.distanceToBoundary(pos.x(), pos.y());
 		double inward = Double.NaN;
-		if (edge < 520) {
+		if (edge < EDGE_ZONE) {
 			double gx = area.distanceToBoundary(pos.x() + 10, pos.y()) - area.distanceToBoundary(pos.x() - 10, pos.y());
 			double gy = area.distanceToBoundary(pos.x(), pos.y() + 10) - area.distanceToBoundary(pos.x(), pos.y() - 10);
 			if (Math.hypot(gx, gy) > 1e-6) {
@@ -180,6 +197,23 @@ final class Helm {
 				if (edge < 260) {
 					speed = Math.max(speed, 6.0);
 				}
+				if (edge < 600) {
+					forcedTurn = 0; // no going the long way round out here: that way lies the edge
+				}
+			}
+		}
+		// A boat that is not going to get its bow round before the edge stops instead, whatever is
+		// chasing it: a hit can be survived, leaving the area cannot.
+		if (Double.isNaN(inward)) {
+			edgeBrake = false;
+		} else {
+			// Speed over the ground toward the edge: a current can carry a stopped boat out as well.
+			double outSpeed = -(ground.x() * Math.sin(inward) + ground.y() * Math.cos(inward));
+			boolean need = edge < 160 || (outSpeed > 0.3 && edge - 70 < outSpeed * 6.0 + outSpeed * outSpeed / 0.9);
+			if (need) {
+				edgeBrake = true;
+			} else if (edge > 230 && outSpeed < 0) {
+				edgeBrake = false;
 			}
 		}
 
@@ -258,6 +292,16 @@ final class Helm {
 		if (!Double.isNaN(inward)) {
 			// Whatever the terrain logic above has decided: the edge of the area has the last word.
 			heading = keepInside(heading, inward, edge);
+			if (edgeBrake) {
+				heading = inward;
+				terrainAlarm = true;
+				if (Math.abs(Geo.wrap(pose.heading() - inward)) < Math.toRadians(85)) {
+					reverseTarget = Double.NaN; // the bow already points in: drive
+					speed = Math.max(speed, 8.0);
+				} else {
+					reverseTarget = -2.6;
+				}
+			}
 		}
 		double zCmd = Geo.clamp(Math.max(depth, ceilingNow), DEEPEST, SHALLOWEST);
 
@@ -463,8 +507,9 @@ final class Helm {
 			if (worst > IMPASSABLE_FLOOR - 10) {
 				score -= 5000;
 			}
-			if (area.distanceToBoundary(pos.x() + sx * 400, pos.y() + sy * 400) < 150) {
-				score -= 5000;
+			if (area.distanceToBoundary(pos.x() + sx * 400, pos.y() + sy * 400) < 150
+					|| area.distanceToBoundary(pos.x() + sx * 200, pos.y() + sy * 200) < 150) {
+				score -= 50000; // nothing is worse than the edge of the area
 			}
 			if (score > bestScore) {
 				bestScore = score;
