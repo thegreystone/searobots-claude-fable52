@@ -118,7 +118,9 @@ public class Fable52Torpedo implements TorpedoController {
 		double speed = Math.max(in.speed(), 1.0);
 		double dt = in.deltaTimeSeconds();
 		double sinceLaunch = (tick - launchTick) * dt;
-		out.setThrottle(1.0);
+		// The motor burns fuel only on ticks it is told to run, and it spools down twice as fast as
+		// it spools up: resting it every third tick keeps it at 99 % thrust on two thirds of the fuel.
+		out.setThrottle((tick - launchTick) % 3 == 2 ? 0.0 : 1.0);
 
 		// ── Sense ──
 		if (in.activeSonarCooldownTicks() == 0 && tick - launchTick > 25) {

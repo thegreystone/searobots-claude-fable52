@@ -30,6 +30,8 @@ final class SeaChart {
 	private final float[] ceiling;
 	/** Shallowest floor in the cell itself. */
 	private final float[] ownCeiling;
+	/** Deepest floor in the cell itself: above about -4 m there is no water to float in. */
+	private final float[] deepest;
 	/** 0 = blocked, otherwise traversal cost multiplier >= 1. */
 	private final float[] cost;
 	/** 0 = blocked, otherwise the id of the connected body of passable water the cell belongs to. */
@@ -61,6 +63,7 @@ final class SeaChart {
 		this.origin = -(n - 1) * CELL / 2.0;
 		int total = n * n;
 		ownCeiling = new float[total];
+		deepest = new float[total];
 		ceiling = new float[total];
 		cost = new float[total];
 		region = new int[total];
@@ -81,16 +84,20 @@ final class SeaChart {
 			double cy = origin + r * CELL;
 			for (int c = 0; c < n; c++) {
 				double cx = origin + c * CELL;
-				double max = -1e9;
+				double max = -1e9, min = 1e9;
 				for (double oy = -half; oy <= half + 1e-6; oy += step) {
 					for (double ox = -half; ox <= half + 1e-6; ox += step) {
 						double e = terrain.elevationAt(cx + ox, cy + oy);
 						if (e > max) {
 							max = e;
 						}
+						if (e < min) {
+							min = e;
+						}
 					}
 				}
 				ownCeiling[r * n + c] = (float) max;
+				deepest[r * n + c] = (float) min;
 			}
 		}
 		for (int r = 0; r < n; r++) {
@@ -276,6 +283,12 @@ final class SeaChart {
 	double ceilingAt(double x, double y) {
 		int c = col(x), r = row(y);
 		return inGrid(c, r) ? ceiling[r * n + c] : 0;
+	}
+
+	/** Deepest floor within the position's own 100 m cell. */
+	double deepestAt(double x, double y) {
+		int c = col(x), r = row(y);
+		return inGrid(c, r) ? deepest[r * n + c] : 0;
 	}
 
 	/** Shallowest floor within the position's own 100 m cell. */

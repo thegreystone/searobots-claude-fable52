@@ -15,6 +15,8 @@ final class Lookout {
 	private static final double BUDGET_DB = 40.0;
 	/** Depth at which the enemy is assumed to be when working out what a ping can see. */
 	private static final double TARGET_DEPTH = -70.0;
+	/** Depth of the sound line to a boat that rides high over shoal water. */
+	private static final double HIGH_LINE = -8.0;
 
 	private final SeaChart chart;
 	private final long[] seen;
@@ -34,23 +36,30 @@ final class Lookout {
 		for (int ray = 0; ray < RAYS; ray++) {
 			double h = ray * (Geo.TWO_PI / RAYS);
 			double sx = Math.sin(h), sy = Math.cos(h);
-			double loss = 0;
+			double loss = 0, lossHigh = 0;
+			double line = Math.max(z, TARGET_DEPTH) - 15;
 			for (double d = 0; d <= maxRange; d += SeaChart.CELL) {
 				double px = x + sx * d, py = y + sy * d;
 				int c = chart.col(px), r = chart.row(py);
 				if (!chart.inGrid(c, r)) {
 					break;
 				}
-				// Sound line from us down (or up) to a boat at the assumed depth in this cell.
+				// Sound line from us down (or up) to a boat at the assumed depth in this cell. A boat
+				// over a shoal (or aground on a beach) rides high instead: it is judged along a line
+				// just under the surface, which only land and reefs interrupt.
 				double floor = chart.ownCeilingAt(px, py);
-				double line = Math.max(z, TARGET_DEPTH) - 15;
+				if (floor <= line ? loss <= BUDGET_DB : lossHigh <= BUDGET_DB) {
+					seen[r * n + c] = tick;
+				}
 				if (floor > line) {
 					loss += floor >= 0 ? 300 : 150.0 * Math.min((floor - line) / 50.0, 1.0);
-					if (loss > BUDGET_DB) {
-						break;
-					}
 				}
-				seen[r * n + c] = tick;
+				if (floor > HIGH_LINE) {
+					lossHigh += floor >= 0 ? 300 : 150.0 * Math.min((floor - HIGH_LINE) / 50.0, 1.0);
+				}
+				if (loss > BUDGET_DB && lossHigh > BUDGET_DB) {
+					break;
+				}
 			}
 		}
 	}
@@ -91,8 +100,8 @@ final class Lookout {
 							continue;
 						}
 						double wx = chart.cellX(cc), wy = chart.cellY(rr);
-						if (chart.ownCeilingAt(wx, wy) > -25 || chart.area.distanceToBoundary(wx, wy) < 0) {
-							continue; // land or outside: nobody there
+						if (chart.deepestAt(wx, wy) > -5 || chart.area.distanceToBoundary(wx, wy) < 0) {
+							continue; // dry land or outside: nobody there
 						}
 						if (tick - seen[rr * n + cc] > staleAfter) {
 							stale++;

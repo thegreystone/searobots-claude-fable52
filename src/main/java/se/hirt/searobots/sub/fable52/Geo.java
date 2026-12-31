@@ -42,4 +42,29 @@ final class Geo {
 	static double sq(double v) {
 		return v * v;
 	}
+
+	/** Appends {@code v} with a fixed number of decimals (plain digits, '.' as separator). */
+	static StringBuilder fix(StringBuilder sb, double v, int decimals) {
+		if (!Double.isFinite(v)) {
+			return sb.append('0');
+		}
+		long scale = 1;
+		for (int i = 0; i < decimals; i++) {
+			scale *= 10;
+		}
+		long r = Math.round(Math.abs(v) * scale);
+		if (v < 0 && r != 0) {
+			sb.append('-');
+		}
+		sb.append(r / scale);
+		if (decimals > 0) {
+			sb.append('.');
+			long frac = r % scale;
+			for (long s = scale / 10; s > 1 && frac < s; s /= 10) {
+				sb.append('0');
+			}
+			sb.append(frac);
+		}
+		return sb;
+	}
 }

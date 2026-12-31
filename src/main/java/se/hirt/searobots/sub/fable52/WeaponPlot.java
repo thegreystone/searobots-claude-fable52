@@ -28,7 +28,19 @@ final class WeaponPlot {
 		int misses;
 
 		double fuelLeft(long now) {
-			return Engagement.TORPEDO_FUEL - (now - launchTick) * 0.02;
+			double nominal = (own ? Engagement.OWN_FUEL : Engagement.TORPEDO_FUEL) - (now - launchTick) * 0.02;
+			// What it does counts for more than what the book says: a weapon seen making way at
+			// speed is under power, however long it has been out.
+			if (sightings >= 2 && (now - tick) * 0.02 < 12) {
+				double v = Math.hypot(vx, vy);
+				if (v > 17.0) {
+					return Math.max(nominal, 30.0);
+				}
+				if (v > 13.0) {
+					return Math.max(nominal, 12.0);
+				}
+			}
+			return nominal;
 		}
 
 		double px(long now) {
