@@ -20,7 +20,6 @@ import se.hirt.searobots.api.Waypoint;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 /**
  * Fable 5.2: a clean-room SeaRobots attack submarine.
@@ -77,6 +76,7 @@ public class Fable52Submarine implements SubmarineController {
 	private double lastFuse;
 	/** Ticks at which our weapons left, and how many of ours have since been heard to detonate. */
 	private final long[] launchTicks = new long[16];
+	private final double[] launchFuse = new double[16];
 	private int launches, ownDetonations;
 	/** What the enemy does when shot at: 0 unknown, 1 runs, -1 does not. */
 	private int enemyRuns;
@@ -98,11 +98,18 @@ public class Fable52Submarine implements SubmarineController {
 	private boolean escapable = true, comfortable = true, canKill, straightHit, nearMiss;
 	private long assessedTick, escapeCheckedTick, evadePlannedTick;
 	private boolean evadeRouteValid;
+	/** Whether the route being run gets us clear, and if not, until when it keeps us ahead. */
+	private boolean evadeOk = true;
+	private boolean evadeDoomed;
+	private long evadePromise;
 	private final double[] runX = new double[48];
 	private final double[] runY = new double[48];
 	private int runLength, runIndex;
 	private long searchUntil;
 	private boolean pingedLastTick;
+	/** Our sonar beat: the tick of the last ping, the ticks between pings, and when the first one goes. */
+	private long lastPingTick = -1, firstPingTick;
+	private int pingPeriod;
 	private boolean gotEnemyEcho;
 	private boolean urgent;
 	private boolean cornerShot;
@@ -150,6 +157,9 @@ public class Fable52Submarine implements SubmarineController {
 		salvoLeft = 0;
 		lastFuse = 17.0;
 		lastLaunchTick = -100000;
+		lastPingTick = -1;
+		firstPingTick = 0;
+		pingPeriod = 0;
 		suspectUntil = -1;
 		searchUntil = -1;
 		assessedTick = escapeCheckedTick = evadePlannedTick = -100000;
@@ -157,6 +167,8 @@ public class Fable52Submarine implements SubmarineController {
 		canKill = straightHit = nearMiss = false;
 		runLength = 0;
 		evadeRouteValid = false;
+		evadeOk = true;
+		evadeDoomed = false;
 	}
 
 	@Override
@@ -191,6 +203,7 @@ public class Fable52Submarine implements SubmarineController {
 			lookout.swept(tick, x, y, z); // an empty ping still says where he is not
 		}
 		readPassive(in);
+		plot.deadReckon(tick, x, y);
 		plot.expire(tick);
 		judgeLastSalvo();
 		if (salvoPeak > 0 && (tick - lastHostileEchoTick) > 50 * 200) {
@@ -211,14 +224,24 @@ public class Fable52Submarine implements SubmarineController {
 			}
 		}
 
-		pingedLastTick = in.activeSonarCooldownTicks() == 0;
+		// Ping at every opportunity once started, never skipping one: our weapons tell their own
+		// boat from the target by this beat. It starts a moment into the match, at a time taken
+		// from where we happen to be, so that it does not coincide with anyone else's.
+		if (lastPingTick < 0 && firstPingTick == 0) {
+			firstPingTick = tick + 9 + ((long) Math.abs(x * 3.7 + y * 1.3)) % 211;
+		}
+		pingedLastTick = in.activeSonarCooldownTicks() == 0 && tick >= firstPingTick;
 		if (pingedLastTick) {
 			out.activeSonarPing();
+			if (lastPingTick >= 0) {
+				pingPeriod = (int) Math.min(tick - lastPingTick, 100000);
+			}
+			lastPingTick = tick;
 		}
 
 		double wantHeading, wantDepth = COMBAT_DEPTH, wantSpeed;
 		urgent = false;
-		boolean threatened = gatherThreats();
+		boolean threatened = gatherThreats(1e9);
 		boolean suspect = !threatened && tick < suspectUntil && enemy.valid;
 
 		if (threatened || suspect) {
@@ -227,24 +250,53 @@ public class Fable52Submarine implements SubmarineController {
 			if (suspect) {
 				// Heard but not yet placed: assume it has just left the enemy's tubes.
 				escape.clearThreats();
-				escape.addThreat(enemy.px(tick), enemy.py(tick), Engagement.TORPEDO_FUEL, TORPEDO_SPEED);
+				escape.addThreat(enemy.px(tick), enemy.py(tick), plot.legs(), TORPEDO_SPEED);
 			}
 			if (tick - evadePlannedTick >= 100 || !evadeRouteValid) {
 				boolean ok = escape.plan(x, y, heading, speed, hpRatio, 0.5, 5.0);
-				adoptRoute();
+				long promise = ok || Double.isNaN(escape.escapeSeconds) ? Long.MAX_VALUE
+						: tick + (long) (50 * escape.escapeSeconds);
+				// A route that does not get us clear only replaces the one being run if it buys
+				// clearly more time: chopping between two bad routes is worse than either.
+				if (ok || !evadeRouteValid || evadeOk || runIndex >= runLength - 1 || promise > evadePromise + 50 * 6) {
+					adoptRoute();
+					evadePromise = promise;
+				}
+				evadeOk = ok;
 				evadeRouteValid = true;
 				evadePlannedTick = tick;
-				if (!ok) {
-					mode = "EVADE!";
+				// The route is laid for the longest legs his weapons could have. Whether to shoot as
+				// if there were nothing left to lose goes by the legs they are expected to have.
+				evadeDoomed = !ok;
+				if (!ok && threatened && plot.legs() > plot.hostileEndurance + 1) {
+					gatherThreats(plot.hostileEndurance);
+					evadeDoomed = !escape.plan(x, y, heading, speed, hpRatio, 0.5, 5.0);
 				}
+			}
+			if (!evadeOk) {
+				mode = evadeDoomed ? "EVADE!" : "EVADE~";
 			}
 			wantHeading = followRun();
 			if (Double.isNaN(wantHeading)) {
 				wantHeading = fallbackFlee();
+			} else {
+				helm.alongRoute(runX, runY, runIndex, runLength);
 			}
 			wantSpeed = Helm.MAX_SPEED;
 			wantDepth = Geo.clamp(z, -200, -55);
 			urgent = true;
+			if (threatened && enemy.valid && !enemyDead && enemy.fixAgeSeconds(tick) < 6.0) {
+				// Running does not stop us shooting: he is busy too, and if we are not going to make
+				// it there is nothing to save the weapons for.
+				double ex = enemy.px(tick), ey = enemy.py(tick);
+				double bearing = Geo.bearing(x, y, ex, ey);
+				if (tick - assessedTick >= 50) {
+					assessShot(ex, ey, bearing);
+					assessedTick = tick;
+				}
+				considerFiring(out, ex, ey, Math.hypot(ex - x, ey - y), bearing,
+						enemyLaunched >= config.torpedoCount(), evadeDoomed);
+			}
 		} else if (objectiveIndex < objectives.size()) {
 			// ── Mandatory navigation objectives ──
 			mode = "OBJECTIVE";
@@ -260,12 +312,18 @@ public class Fable52Submarine implements SubmarineController {
 			// ── Search: nothing on the plot (or nothing left to shoot at) ──
 			mode = enemyDead ? "DONE" : "SEARCH";
 			evadeRouteValid = false;
-			if (tick > searchUntil || !lookout.haveGoal
-					|| Math.hypot(lookout.goalX - x, lookout.goalY - y) < 350) {
+			if (lookout.haveGoal && Math.hypot(lookout.goalX - x, lookout.goalY - y) < 350) {
+				lookout.arrived(tick);
+			}
+			// A goal is held until it is reached, or the pings made on the way have seen what it was
+			// chosen for: going somewhere else every few minutes never gets to the far basins.
+			if (tick > searchUntil || !lookout.haveGoal || (tick % 500 == 0 && lookout.goalFaded(tick))) {
 				boolean hint = enemy.valid && !enemyDead;
 				boolean wary = hint && enemyLaunched < config.torpedoCount();
-				lookout.chooseGoal(tick, x, y, enemy.x, enemy.y, hint, wary ? 4300 : 0);
-				searchUntil = tick + 50 * 150;
+				// Keep clear of where he was last seen only while that still says where he is.
+				double keepOut = wary ? Geo.clamp(3000 - 12 * (enemy.fixAgeSeconds(tick) - 75), 0, 3000) : 0;
+				lookout.chooseGoal(tick, x, y, enemy.x, enemy.y, hint, keepOut);
+				searchUntil = tick + (long) (50 * (wary ? 150 : 120 + lookout.goalDistance / 8.0));
 			}
 			wantHeading = lookout.haveGoal ? navigate(lookout.goalX, lookout.goalY) : heading;
 			wantSpeed = enemyDead ? 4.0 : 12.0;
@@ -294,7 +352,7 @@ public class Fable52Submarine implements SubmarineController {
 			double blind = enemy.fixAgeSeconds(tick);
 			boolean unseen = blind > 8.0;
 			if (tick - escapeCheckedTick >= 150) {
-				double creep = unseen ? Math.min(7.0 * blind, range * 0.5) : 0;
+				double creep = unseen ? Math.min(11.0 * blind, range * 0.5) : 0;
 				assessEscape(ex - Math.sin(bearing) * creep, ey - Math.cos(bearing) * creep, bearing, range - creep,
 						enemyDry, unseen ? 14.0 : 7.0);
 				escapeCheckedTick = tick;
@@ -317,8 +375,10 @@ public class Fable52Submarine implements SubmarineController {
 				wantHeading = followRun();
 				if (Double.isNaN(wantHeading)) {
 					wantHeading = clearHeading(bearing + Math.PI, 800);
+				} else {
+					helm.alongRoute(runX, runY, runIndex, runLength);
 				}
-				wantSpeed = 13.5;
+				wantSpeed = Helm.MAX_SPEED;
 			} else if (dry) {
 				// Nothing left to shoot with: stay alive, stay away.
 				mode = "DRY";
@@ -343,7 +403,7 @@ public class Fable52Submarine implements SubmarineController {
 				wantHeading = clearHeading(bearing + side * Math.toRadians(unseen ? 90 : 62), 900);
 				wantSpeed = 12.0;
 			}
-			considerFiring(out, ex, ey, range, bearing, enemyDry);
+			considerFiring(out, ex, ey, range, bearing, enemyDry, false);
 		}
 
 		if (Double.isNaN(wantHeading)) {
@@ -362,10 +422,12 @@ public class Fable52Submarine implements SubmarineController {
 			if (!e.ownTorpedo()) {
 				continue;
 			}
+			// Weapons mostly go off in the order they left; the fuse of the oldest one still out.
+			double fuse = ownDetonations < launches ? launchFuse[ownDetonations % launchFuse.length] : lastFuse;
 			ownDetonations++;
 			if (e.submarineHit() && e.rangeMetres() > 90 && !enemyDead) {
 				ownHits++;
-				enemyHp -= 1200.0 * Geo.sq(1.0 - lastFuse / 50.0);
+				enemyHp -= 1200.0 * Geo.sq(1.0 - fuse / 50.0);
 				if (enemyHp <= 0) {
 					enemyDead = true;
 					enemyDeadTick = tick;
@@ -384,7 +446,7 @@ public class Fable52Submarine implements SubmarineController {
 	private int ownWeaponsRunning() {
 		int recent = 0;
 		for (int i = 0; i < Math.min(launches, launchTicks.length); i++) {
-			if ((tick - launchTicks[i]) * 0.02 < 300) {
+			if ((tick - launchTicks[i]) * 0.02 < Engagement.OWN_FUEL + 24) {
 				recent++;
 			}
 		}
@@ -400,8 +462,17 @@ public class Fable52Submarine implements SubmarineController {
 		// Which echo is the submarine? The engine reports a mature solution only for a hull.
 		SonarContact sub = null;
 		for (SonarContact c : returns) {
-			if (c.range() > 0 && c.solutionQuality() > 0.3) {
+			if (c.range() > 0 && c.solutionQuality() > 0.3 && !isWeapon(c)) {
 				if (sub == null || c.signalExcess() > sub.signalExcess()) {
+					sub = c;
+				}
+			}
+		}
+		if (sub == null) {
+			// An echo as long as a hull is a hull, whatever else is known about it.
+			for (SonarContact c : returns) {
+				if (c.range() > 0 && c.classification() == SonarContact.Classification.SUBMARINE
+						&& (sub == null || c.signalExcess() > sub.signalExcess())) {
 					sub = c;
 				}
 			}
@@ -414,7 +485,7 @@ public class Fable52Submarine implements SubmarineController {
 					continue;
 				}
 				double d = Math.hypot(echoX(c) - enemy.px(tick), echoY(c) - enemy.py(tick));
-				if (d < bestD && c.estimatedSpeed() < 17.5) {
+				if (d < bestD && c.estimatedSpeed() < 17.5 && !isWeapon(c)) {
 					bestD = d;
 					sub = c;
 				}
@@ -432,7 +503,7 @@ public class Fable52Submarine implements SubmarineController {
 			}
 			weapons++;
 			plot.observe(tick, x, y, echoX(c), echoY(c), c.estimatedDepth(), enemy.px(tick), enemy.py(tick),
-					enemy.valid);
+					enemy.valid, c.estimatedSpeed());
 		}
 		// Count the enemy's magazine down. Only weapons that cannot be ours are counted, and each
 		// salvo by the most seen in one ping, so the count can run low but never high.
@@ -441,6 +512,11 @@ public class Fable52Submarine implements SubmarineController {
 			salvoPeak = Math.max(salvoPeak, hostile);
 			lastHostileEchoTick = tick;
 		}
+	}
+
+	/** The echo is too short to be a hull: sonar is sure of that whenever the echo is clear at all. */
+	private static boolean isWeapon(SonarContact c) {
+		return c.classification() == SonarContact.Classification.TORPEDO;
 	}
 
 	private double groundRange(SonarContact c) {
@@ -484,14 +560,14 @@ public class Fable52Submarine implements SubmarineController {
 	}
 
 	/** Loads every weapon that is coming our way into the escape planner. */
-	private boolean gatherThreats() {
+	private boolean gatherThreats(double legs) {
 		escape.clearThreats();
 		boolean any = false;
 		for (WeaponPlot.Weapon w : plot.weapons) {
 			if (!plot.isThreat(w, tick, x, y)) {
 				continue;
 			}
-			escape.addThreat(w.px(tick), w.py(tick), Math.max(w.fuelLeft(tick), 0), TORPEDO_SPEED);
+			escape.addThreat(w.px(tick), w.py(tick), Math.max(w.fuelLeft(tick, legs), 0), TORPEDO_SPEED);
 			any = true;
 		}
 		return any;
@@ -508,7 +584,7 @@ public class Fable52Submarine implements SubmarineController {
 		// With some margin: as if he were a few hundred metres closer and his weapon a little faster.
 		double closer = Math.min(600, range * 0.25);
 		escape.clearThreats();
-		escape.addThreat(ex - Math.sin(bearing) * closer, ey - Math.cos(bearing) * closer, Engagement.TORPEDO_FUEL,
+		escape.addThreat(ex - Math.sin(bearing) * closer, ey - Math.cos(bearing) * closer, plot.hostileEndurance,
 				23.6);
 		comfortable = escape.plan(x, y, heading, speed, hpRatio, delay, 14.0);
 		if (comfortable) {
@@ -516,7 +592,7 @@ public class Fable52Submarine implements SubmarineController {
 			return;
 		}
 		escape.clearThreats();
-		escape.addThreat(ex, ey, Engagement.TORPEDO_FUEL, 23.2);
+		escape.addThreat(ex, ey, plot.hostileEndurance, 23.2);
 		escapable = escape.plan(x, y, heading, speed, hpRatio, 5.0, 8.0);
 		if (!escapable) {
 			adoptRoute();
@@ -532,10 +608,10 @@ public class Fable52Submarine implements SubmarineController {
 		double eh = enemy.speed() > 1.0 ? enemy.heading() : Geo.norm(bearing + Math.PI);
 		double ehp = Geo.clamp(enemyHp / config.startingHp(), 0.05, 1);
 		canKill = sim.run(x, y, heading, speed + 3, ex, ey, eh, enemy.speed(), 0, ehp, true, 2.5,
-				Engagement.TORPEDO_FUEL - 14);
+				Engagement.OWN_FUEL - 16);
 		nearMiss = !canKill && sim.closest < 450;
 		straightHit = canKill || (sim.run(x, y, heading, speed + 3, ex, ey, eh, enemy.speed(), 0, ehp, false, 0,
-				Engagement.TORPEDO_FUEL - 14) && sim.hitTime < 185);
+				Engagement.OWN_FUEL - 16) && sim.hitTime < 185);
 	}
 
 	/** Watches what the enemy does after we shoot, to learn whether he is the kind that runs. */
@@ -545,7 +621,7 @@ public class Fable52Submarine implements SubmarineController {
 		}
 		double since = (tick - lastLaunchTick) * 0.02;
 		if (enemy.valid && enemy.hasVelocity() && enemy.fixAgeSeconds(tick) < 6 && enemy.speed() > 12.0
-				&& since > 15 && since < 200) {
+				&& since > 15 && since < 300) {
 			enemyRuns = 1;
 			enemyRunsObserved = true;
 			salvoJudged = true;
@@ -555,21 +631,25 @@ public class Fable52Submarine implements SubmarineController {
 				enemyRunsObserved = true;
 			}
 			salvoJudged = true;
-		} else if (since > 260) {
+		} else if (since > Engagement.OWN_FUEL + 20) {
 			salvoJudged = true;
 		}
 	}
 
 	// ── Weapons ──────────────────────────────────────────────────────
 
+	/**
+	 * @param doomed
+	 *            a weapon is coming that we do not expect to get away from
+	 */
 	private void considerFiring(SubmarineOutput out, double ex, double ey, double range, double bearing,
-			boolean enemyDry) {
+			boolean enemyDry, boolean doomed) {
 		if (torpedoes <= 0 || salvoLeft > 0 || enemyDead || enemy.fixAgeSeconds(tick) > 6.0 || range < 450) {
 			return;
 		}
 		boolean cornered = !escapable && !enemyDry && torpedoes > 2 && (enemyRuns == 1 || enemyLaunched + salvoPeak > 0);
-		if ((tick - lastLaunchTick) < 50 * 20 || (ownWeaponsRunning() > 0 && !cornered)
-				|| (cornered && (tick - lastLaunchTick) < 50 * 90)) {
+		if ((tick - lastLaunchTick) < 50 * 20 || (ownWeaponsRunning() > 0 && !cornered && !doomed)
+				|| ((cornered || doomed) && (tick - lastLaunchTick) < 50 * 90)) {
 			return; // let the weapons already running do their work first
 		}
 		// Closing rate: positive when the enemy comes toward us.
@@ -578,6 +658,8 @@ public class Fable52Submarine implements SubmarineController {
 		cornerShot = false;
 		if (canKill) {
 			fire = true; // he cannot outrun it
+		} else if (doomed) {
+			fire = straightHit || range < 4000; // nothing to lose
 		} else if (!escapable && !enemyDry && torpedoes > 2 && (enemyRuns == 1 || enemyLaunched + salvoPeak > 0)) {
 			// He is where we could not run out his shot. A weapon in the water makes him break
 			// off and run instead: one torpedo spent to turn the tables.
@@ -593,7 +675,7 @@ public class Fable52Submarine implements SubmarineController {
 		} else {
 			fire = straightHit && enemy.hasVelocity() && (closing > 2.5 || range < 3600);
 		}
-		if (!fire || !waterBetween(ex, ey)) {
+		if (!fire || !waterBetween(ex, ey) || !bowClear()) {
 			return;
 		}
 		out.publishFiringSolution(new FiringSolution(ex, ey, enemy.heading(), enemy.speed(), canKill ? 1.0 : 0.6));
@@ -614,12 +696,26 @@ public class Fable52Submarine implements SubmarineController {
 		double ex = enemy.px(tick), ey = enemy.py(tick);
 		double fuse = chooseFuse();
 		double briefingError = 120 + 0.04 * enemy.lastFixRange + 14 * enemy.fixAgeSeconds(tick);
-		String mission = String.format(Locale.ROOT, "F1,%.1f,%.1f,%.1f,%.2f,%.2f,%.1f,%.1f,%.2f,%.2f,%d,%.1f,%.0f",
-				ex, ey, enemy.z, enemy.vx, enemy.vy, x, y, speed * Math.sin(heading), speed * Math.cos(heading), tick,
-				fuse, briefingError);
-		out.launchTorpedo(new TorpedoLaunchCommand(Geo.bearing(x, y, ex, ey), 0, fuse, mission));
+		StringBuilder m = new StringBuilder(96).append("F1,");
+		Geo.fix(m, ex, 1).append(',');
+		Geo.fix(m, ey, 1).append(',');
+		Geo.fix(m, enemy.z, 1).append(',');
+		Geo.fix(m, enemy.vx, 2).append(',');
+		Geo.fix(m, enemy.vy, 2).append(',');
+		Geo.fix(m, x, 1).append(',');
+		Geo.fix(m, y, 1).append(',');
+		Geo.fix(m, speed * Math.sin(heading), 2).append(',');
+		Geo.fix(m, speed * Math.cos(heading), 2).append(',');
+		m.append(tick).append(',');
+		Geo.fix(m, fuse, 1).append(',');
+		Geo.fix(m, briefingError, 0).append(',');
+		m.append(lastPingTick).append(',').append(pingPeriod).append(',');
+		// Hull distance within which a hit finishes him, for the weapon's own judgement.
+		Geo.fix(m, 50.0 * (1.0 - Math.sqrt(Math.max(enemyHp, 30.0) / 1200.0)) - 0.6, 1);
+		out.launchTorpedo(new TorpedoLaunchCommand(Geo.bearing(x, y, ex, ey), 0, fuse, m.toString()));
 		plot.noteOwnLaunch(tick, x, y);
 		launchTicks[launches % launchTicks.length] = tick;
+		launchFuse[launches % launchFuse.length] = fuse;
 		launches++;
 		lastFuse = fuse;
 		lastLaunchTick = tick;
@@ -634,9 +730,10 @@ public class Fable52Submarine implements SubmarineController {
 	 */
 	private double chooseFuse() {
 		double hp = Math.max(enemyHp, 30.0);
+		// The largest radius at which this hit alone finishes him; if there is none, the smallest
+		// radius allowed, which leaves him with next to nothing and too slow to run from the next.
 		double single = 50.0 * (1.0 - Math.sqrt(hp / 1200.0));
-		double pair = 50.0 * (1.0 - Math.sqrt(hp / 2400.0));
-		double fuse = (single >= 12.0 ? single : pair) - 0.6;
+		double fuse = single - 0.6;
 		// Distance the weapon opens on us in five seconds (it leaves 3 m/s faster and accelerates to 23).
 		double v0 = Math.max(speed, 0) + 3.0;
 		double a0 = 0.5 * Math.log((23.0 + v0) / Math.max(23.0 - v0, 0.01));
@@ -646,6 +743,17 @@ public class Fable52Submarine implements SubmarineController {
 		return Geo.clamp(fuse, config.minFuseRadius(), config.maxFuseRadius());
 	}
 
+	/** True if a weapon leaving the tubes has water to turn in: it goes where the bow points first. */
+	private boolean bowClear() {
+		double s = Math.sin(heading), c = Math.cos(heading);
+		for (double d = 40; d <= 480; d += 40) {
+			if (terrain.elevationAt(x + s * d, y + c * d) > -14) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	/** True if no land stands between us and the point (a torpedo can swim over shoals). */
 	private boolean waterBetween(double tx, double ty) {
 		double dx = tx - x, dy = ty - y;
@@ -653,7 +761,10 @@ public class Fable52Submarine implements SubmarineController {
 		int steps = Math.max(1, (int) (dist / 40));
 		for (int i = 1; i < steps; i++) {
 			double t = (double) i / steps;
-			if (terrain.elevationAt(x + dx * t, y + dy * t) > -18) {
+			// Close to the target the weapon is coming up (or down) to it anyway: a boat sitting
+			// in shoal water can still be reached over anything the weapon itself can swim over.
+			double limit = dist * (1 - t) < 350 ? -7 : -18;
+			if (terrain.elevationAt(x + dx * t, y + dy * t) > limit) {
 				return false;
 			}
 		}
@@ -757,10 +868,12 @@ public class Fable52Submarine implements SubmarineController {
 		}
 		if ((tick & 7) == 0) {
 			double range = enemy.valid ? Math.hypot(enemy.px(tick) - x, enemy.py(tick) - y) : -1;
-			out.setStatus(String.format(Locale.ROOT, "%s R%.0f %s%s%s%s e%d h%d r%d%s", mode, range,
-					escapable ? "s" : "-", comfortable ? "m" : "-", canKill ? "K" : (straightHit ? "k" : "-"),
-					nearMiss ? "n" : "", enemyLaunched + salvoPeak, ownHits, enemyRuns,
-					helm.terrainAlarm ? " TERR" : ""));
+			StringBuilder s = new StringBuilder(48).append(mode).append(" R");
+			Geo.fix(s, range, 0).append(' ').append(escapable ? 's' : '-').append(comfortable ? 'm' : '-')
+					.append(canKill ? 'K' : (straightHit ? 'k' : '-')).append(nearMiss ? "n" : "").append(" e")
+					.append(enemyLaunched + salvoPeak).append(" h").append(ownHits).append(" r").append(enemyRuns)
+					.append(helm.terrainAlarm ? " TERR" : "");
+			out.setStatus(s.toString());
 		}
 	}
 }

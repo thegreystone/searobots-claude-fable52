@@ -13,6 +13,8 @@ package se.hirt.searobots.sub.fable52;
 final class Engagement {
 
 	static final double TORPEDO_FUEL = 240.0;
+	/** How long our own weapons run under power: they rest the motor every third tick. */
+	static final double OWN_FUEL = 356.0;
 	private static final double DT = 0.5;
 
 	/** Results of the last {@link #run}. */
@@ -80,7 +82,7 @@ final class Engagement {
 			double wCmdM = Geo.clamp(mw + (10.0 / 1.2) * (wDesM - mw), -wMaxM, wMaxM);
 			mw += (wCmdM - mw) * (DT / 10.0);
 			mh += mw * DT;
-			double thrust = t < fuel ? 1587.0 : 0.0;
+			double thrust = t < fuel ? 1571.0 : 0.0;
 			mv += (thrust - 3.0 * mv * mv) / 400.0 * DT;
 			mx += mv * Math.sin(mh) * DT;
 			my += mv * Math.cos(mh) * DT;

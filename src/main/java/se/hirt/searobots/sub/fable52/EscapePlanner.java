@@ -120,7 +120,7 @@ final class EscapePlanner {
 		double spoolUp = Geo.sq(Math.max(0, run - Math.max(speed, 0))) / (0.8 * run);
 		searchId++;
 		heapSize = 0;
-		int start = chart.nearestPassable(x, y);
+		int start = chart.nearestRunnable(x, y);
 		if (start < 0) {
 			return false;
 		}
@@ -137,7 +137,7 @@ final class EscapePlanner {
 		for (int k = 0; k < SEED_DIRECTIONS; k++) {
 			double h = heading + k * (Geo.TWO_PI / SEED_DIRECTIONS);
 			double px = x + Math.sin(h) * SEED_RADIUS, py = y + Math.cos(h) * SEED_RADIUS;
-			if (!chart.clearLine(x, y, px, py, 100f)) {
+			if (!chart.clearRun(x, y, px, py, 100f)) {
 				continue;
 			}
 			double turn = Math.abs(Geo.wrap(h - heading));
@@ -159,6 +159,8 @@ final class EscapePlanner {
 		}
 		int last = -1;
 		int goal = -1;
+		int farthest = -1;
+		double farthestArrival = -1;
 		while (heapSize > 0) {
 			float key = heapKey[0];
 			int cur = pop();
@@ -172,7 +174,14 @@ final class EscapePlanner {
 				goal = cur;
 				break;
 			}
-			float costHere = chart.costAt(cx, cy);
+			float costHere = chart.runCostAt(cx, cy);
+			// If there turns out to be no way out, the place to make for is the one the weapons need
+			// longest to get to - in open water rather than among shoals, where the boat is slow.
+			double late = Math.min(arrival(cx, cy), 1e4) - 5.0 * (costHere - 1.0);
+			if (late > farthestArrival) {
+				farthestArrival = late;
+				farthest = cur;
+			}
 			for (int dr = -1; dr <= 1; dr++) {
 				for (int dc = -1; dc <= 1; dc++) {
 					if (dr == 0 && dc == 0) {
@@ -183,7 +192,7 @@ final class EscapePlanner {
 						continue;
 					}
 					double nx = chart.cellX(nc), ny = chart.cellY(nr);
-					float k = chart.costAt(nx, ny);
+					float k = chart.runCostAt(nx, ny);
 					if (k == 0) {
 						continue;
 					}
@@ -208,7 +217,10 @@ final class EscapePlanner {
 				}
 			}
 		}
-		int end = goal >= 0 ? goal : last;
+		// Not beyond the weapons' reach, but ahead of them all the way until they run dry: that is an
+		// escape too. In a cramped corner of the map it is the only kind there is.
+		boolean outlast = goal < 0 && last >= 0 && time[last] >= longestFuel - margin - 12.0;
+		int end = goal >= 0 ? goal : (outlast ? last : farthest);
 		if (end < 0) {
 			return false;
 		}
@@ -224,7 +236,7 @@ final class EscapePlanner {
 			int next = anchor - 1;
 			for (int cand = 0; cand < anchor - 1; cand++) {
 				int idx = chain[cand];
-				if (chart.clearLine(ax, ay, chart.cellX(idx % n), chart.cellY(idx / n), 3.0f)) {
+				if (chart.clearRun(ax, ay, chart.cellX(idx % n), chart.cellY(idx / n), 3.0f)) {
 					next = cand;
 					break;
 				}
@@ -242,10 +254,13 @@ final class EscapePlanner {
 			escapeSeconds = time[goal];
 			return true;
 		}
-		escapeSeconds = time[end];
-		// Not beyond the weapons' reach, but ahead of them all the way until they run dry: that
-		// is an escape too. In a cramped corner of the map it is the only kind there is.
-		return time[end] >= longestFuel - margin - 12.0;
+		if (outlast) {
+			escapeSeconds = time[end];
+			return true;
+		}
+		// How long the weapons need, at the very least, to get to where this route ends.
+		escapeSeconds = Math.min(arrival(chart.cellX(end % n), chart.cellY(end / n)), 1e4);
+		return false;
 	}
 
 	private void push(int cell, float key) {

@@ -38,7 +38,8 @@ final class Navigator {
 		float here = chart.costAt(x, y);
 		// Going straight needs clearly open water; once on a planned route, demand a bit more
 		// before abandoning it, so the boat does not dither between the two.
-		float limit = Math.max(2.2f, Math.max(here, chart.costAt(goalX, goalY)) + 0.6f) - (direct ? 0f : 0.5f);
+		float limit = Math.min(7f, Math.max(2.2f, Math.max(here, chart.costAt(goalX, goalY)) + 0.6f))
+				- (direct ? 0f : 0.5f);
 		if (here > 0 && chart.clearLine(x, y, goalX, goalY, limit)) {
 			direct = true;
 			stuck = false;
@@ -75,7 +76,7 @@ final class Navigator {
 		}
 		// Cut the corner when the following point is already in plain view.
 		if (index < length - 1 && here > 0) {
-			float lim = Math.max(here, chart.costAt(rx[index + 1], ry[index + 1])) + 0.6f;
+			float lim = Math.min(7f, Math.max(here, chart.costAt(rx[index + 1], ry[index + 1])) + 0.6f);
 			if (chart.clearLine(x, y, rx[index + 1], ry[index + 1], lim)) {
 				index++;
 			}
